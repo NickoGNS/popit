@@ -1,0 +1,90 @@
+# Popit
+
+A small app drawer for the Windows taskbar. Pin it, click it, and a rounded grid of your apps pops up right above the click. Click an app to launch it; the drawer hides.
+
+Windows 10 and 11 only.
+
+## Install
+
+1. Download `popit.exe` from the [latest release](https://github.com/NickoGNS/popit/releases/latest), or build it (below). Windows SmartScreen may warn about an unsigned download: choose **More info → Run anyway**.
+2. Put `popit.exe` somewhere permanent, e.g. `%LOCALAPPDATA%\Programs\Popit\`.
+3. Right-click `popit.exe` in Explorer → **Show more options** → **Pin to taskbar**. The drawer has no taskbar button of its own, so pin the file.
+4. Click the pinned icon. The first click starts Popit and opens the drawer; later clicks toggle it.
+
+Popit stays running in the background so the drawer opens instantly. Quit it from **Settings → Quit Popit**.
+
+## Use
+
+- Click an app to launch it. Esc or clicking elsewhere hides the drawer. With more apps than fit on the screen, the grid scrolls with the mouse wheel.
+- Right-click an app (drawer or Settings) for its action list: **Rename**, **Folder…**, **Pin to radial**, **Open file location** and **More options**. Esc or the back arrow closes the list. Rename and Folder take typed text (Enter saves, Esc cancels); **Folder** takes a name: apps sharing a name sit in one folder tile; an empty name takes the app out. **Open file location** selects the app in Explorer (a shortcut resolves to the file it points at). **More options** opens Windows' own right-click menu for the app, with whatever your shell extensions add.
+- Keys **1**–**9** open the matching tile of the drawer, counting from the top left: an app launches, a folder opens. **Ctrl+,** opens Settings.
+- Click a folder tile to open its apps in a panel under its row; click it again to close.
+- Hold **Ctrl+Alt+Space** for the radial selector: it opens at the cursor with your pinned apps as wedges of a wheel (up to 12 wedges; a folder is one). Point at one and release the keys (or click) to launch it. Release with nothing pointed at, or press Esc, to close it.
+- A folder is one wedge, shown when something in it is pinned. Point at it and its pinned apps fan out past the wheel: move outward and point at one, then release.
+- The gear opens Settings: reorder or remove apps, **Add app…**, max columns, launch at login, open the config file.
+- While Settings is open you can drop files from Explorer onto the drawer to add them.
+
+## Updates
+
+A downloaded release checks GitHub for a newer one at start and then once a day. The only request is the public list of this repository's releases; Popit adds nothing to it (GitHub sees your IP address, as with any download). When one is found, Settings shows **Update and restart**: Popit downloads it, checks its SHA-256, swaps the exe and starts again.
+
+- **Settings → Check for updates** turns the check off. **Include pre-releases** also offers betas (`v1.2.0-beta.1`); pre-releases are marked as such on the Releases page.
+- A copy you built yourself never updates.
+
+## Uninstall
+
+Turn off **Launch at login** in Settings, choose **Quit Popit**, then delete `popit.exe` and the folder `%APPDATA%\Popit`. Unpin it from the taskbar if you pinned it.
+
+## Config
+
+`%APPDATA%\Popit\config.toml`, created on first run. Settings writes it for you; you can also edit it by hand: Popit picks the edit up the next time the drawer opens. If the file has an error, Popit shows it with a **Reload** button and never overwrites the file. Any change made in Settings rewrites the file, so comments you add by hand are not kept.
+
+```toml
+max_columns = 6         # 1–12
+launch_at_login = false
+check_updates = true        # release builds only
+prerelease_updates = false  # also offer pre-releases
+
+[[apps]]
+name = "Notepad"
+target = 'C:\Windows\notepad.exe'
+args = 'C:\notes.txt'   # optional command-line arguments
+folder = "Work"         # optional: group apps under a folder
+pinned = true           # optional: show in the radial
+
+[[apps]]
+name = "Firefox"
+target = 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Firefox.lnk'
+
+[[apps]]
+name = "Calculator"      # Store apps: shell:AppsFolder\<AppID from Get-StartApps>
+target = 'shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App'
+
+[[apps]]
+name = "GitHub"
+target = "https://github.com"
+```
+
+If the file cannot be parsed, Popit shows the error and never overwrites it.
+
+## Build
+
+Needs Rust 1.89 or newer (stable) with the MSVC toolchain.
+
+```
+cargo build --release
+```
+
+The binary is `target\release\popit.exe`. Checks: `cargo fmt --check`, `cargo clippy --release --all-targets -- -D warnings`, `cargo test`, `cargo deny check`.
+
+Releases are built by `.github/workflows/release.yml` when a `vX.Y.Z` tag (the version in `Cargo.toml`) is pushed; a tag with a dash (`vX.Y.Z-beta.1`) is a pre-release. Only that build has the updater switched on (`POPIT_UPDATE=1`).
+
+## License
+
+MIT, see `LICENSE`. The licenses of the crates Popit is built from are attached to each release as `THIRD-PARTY-LICENSES.html`.
+
+The exe icon is `assets/icon.ico`, built from `assets/icon.svg` with ImageMagick:
+
+```
+magick -background none -density 1536 assets/icon.svg -define icon:auto-resize=256,64,48,32,24,16 assets/icon.ico
+```

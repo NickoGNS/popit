@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-about
+      - name: Release workflow actions are pinned to commits
+        shell: bash
+        run: "! grep -nE 'uses:' .github/workflows/release.yml | grep -vE '@[0-9a-f]{40}'"
+      - run: cargo deny check
+      - name: Licence page builds (the release publishes it)
+        run: cargo about generate --locked about.hbs -o "$env:RUNNER_TEMP/licenses.html"
+      - run: cargo fmt --check
+      - run: cargo clippy --release --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: popit
+          path: target/release/popit.exe

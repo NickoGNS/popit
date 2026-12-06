@@ -1,0 +1,43 @@
+[package]
+name = "popit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A small taskbar app drawer for Windows"
+license = "MIT"
+publish = false
+
+[dependencies]
+futures = "0.3"
+gpui = "0.2.2"
+image = { version = "0.25", default-features = false }
+raw-window-handle = "0.6"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+toml = "1.2"
+windows-registry = "0.101"
+
+[dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[build-dependencies]
+embed-resource = "3"
