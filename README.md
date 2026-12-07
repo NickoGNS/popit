@@ -7,7 +7,7 @@ A small app drawer for the Windows taskbar. Pin it, click it, and a rounded grid
 ![The Popit drawer on a dark panel: two rows of app tiles, with the Tools folder open and its five apps in a panel under the row.](assets/drawer.png)
 
 > [!NOTE]
-> Early (v0.1.0), one maintainer, no release yet: build from source until the first signed release.
+> Early (v0.1.0), one maintainer. The exe is not code-signed yet, so Windows SmartScreen warns on first run.
 > Windows only. Developed on Windows 11; Windows 10 is untested. MIT licensed.
 
 Windows gives you two ways to launch an app: a taskbar pin, which takes one slot per app, and the Start menu, which lists everything installed. Popit sits between them: one taskbar icon that opens only the apps you chose, grouped in folders, with a radial for the few you reach for all day.
@@ -16,7 +16,9 @@ Popit is one exe, with no installer and no account. It stays running in the back
 
 ## Install
 
-There is no download yet, so build it. You need stable Rust with the MSVC toolchain (`Cargo.toml` declares 1.89 as the minimum, but CI builds on the latest stable, so older versions are untested):
+Download `popit.exe` from the [latest release](https://github.com/NickoGNS/popit/releases/latest). The exe is not code-signed yet, so SmartScreen warns on first run: choose **More info** → **Run anyway**. Compare its SHA-256 with `popit.exe.sha256` from the same release if you want to check the download.
+
+Or build it yourself. You need stable Rust with the MSVC toolchain (`Cargo.toml` declares 1.89 as the minimum, but CI builds on the latest stable, so older versions are untested):
 
 ```
 cargo build --release --locked
@@ -24,7 +26,7 @@ cargo build --release --locked
 
 Then:
 
-1. Put `target\release\popit.exe` somewhere permanent, e.g. `%LOCALAPPDATA%\Programs\Popit\`.
+1. Put `popit.exe` (or `target\release\popit.exe` if you built it) somewhere permanent, e.g. `%LOCALAPPDATA%\Programs\Popit\`.
 2. Right-click `popit.exe` in Explorer → **Show more options** → **Pin to taskbar** (Windows 11; Windows 10 lists **Pin to taskbar** directly). The drawer has no taskbar button of its own, so pin the file.
 3. Click the pinned icon. The first click starts Popit and opens the drawer; later clicks toggle it.
 
