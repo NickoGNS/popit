@@ -10,6 +10,8 @@ A small app drawer for the Windows taskbar. Pin it, click it, and a rounded grid
 > Early (v0.1.0), one maintainer, no release yet: build from source until the first signed release.
 > Windows only. Developed on Windows 11; Windows 10 is untested. MIT licensed.
 
+Windows gives you two ways to launch an app: a taskbar pin, which takes one slot per app, and the Start menu, which lists everything installed. Popit sits between them: one taskbar icon that opens only the apps you chose, grouped in folders, with a radial for the few you reach for all day.
+
 Popit is one exe, with no installer and no account. It stays running in the background, so the drawer is already loaded when you click. It makes no network request except the optional [update check](#updates), and its settings live in one TOML file you can edit by hand. The drawer holds only the apps you add. It does not search or index files and does not replace the Start menu, so use the Start menu for search.
 
 ## Install
