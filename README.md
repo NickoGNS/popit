@@ -1,17 +1,30 @@
 # Popit
 
+![Popit icon](assets/icon.svg)
+
 A small app drawer for the Windows taskbar. Pin it, click it, and a rounded grid of your apps pops up right above the click. Click an app to launch it; the drawer hides.
 
-Windows 10 and 11 only.
+Early (v0.1.0), one maintainer, no release yet: build from source until the first signed release.
+
+Windows only. Developed on Windows 11; Windows 10 is untested. MIT licensed.
+
+Popit is one exe, with no installer and no account. It stays running in the background so the drawer opens instantly, makes no network request except the optional [update check](#updates), and keeps its settings in one TOML file you can edit by hand. It does not search or index files and does not replace the Start menu: it is a grid of the apps you add. For search, use the Start menu.
 
 ## Install
 
-1. Download `popit.exe` from the [latest release](https://github.com/NickoGNS/popit/releases/latest), or build it (below). Windows SmartScreen may warn about an unsigned download: choose **More info → Run anyway**.
-2. Put `popit.exe` somewhere permanent, e.g. `%LOCALAPPDATA%\Programs\Popit\`.
-3. Right-click `popit.exe` in Explorer → **Show more options** → **Pin to taskbar**. The drawer has no taskbar button of its own, so pin the file.
-4. Click the pinned icon. The first click starts Popit and opens the drawer; later clicks toggle it.
+There is no download yet, so build it. You need stable Rust with the MSVC toolchain (`Cargo.toml` declares 1.89 as the minimum, but CI builds on the latest stable, so older versions are untested):
 
-Popit stays running in the background so the drawer opens instantly. Quit it from **Settings → Quit Popit**.
+```
+cargo build --release --locked
+```
+
+Then:
+
+1. Put `target\release\popit.exe` somewhere permanent, e.g. `%LOCALAPPDATA%\Programs\Popit\`.
+2. Right-click `popit.exe` in Explorer → **Show more options** → **Pin to taskbar** (Windows 11; Windows 10 lists **Pin to taskbar** directly). The drawer has no taskbar button of its own, so pin the file.
+3. Click the pinned icon. The first click starts Popit and opens the drawer; later clicks toggle it.
+
+Popit stays running in the background. Quit it from **Settings → Quit Popit**.
 
 ## Use
 
@@ -26,7 +39,7 @@ Popit stays running in the background so the drawer opens instantly. Quit it fro
 
 ## Updates
 
-A downloaded release checks GitHub for a newer one at start and then once a day. The only request is the public list of this repository's releases; Popit adds nothing to it (GitHub sees your IP address, as with any download). When one is found, Settings shows **Update and restart**: Popit downloads it, checks its SHA-256, swaps the exe and starts again.
+A downloaded release checks GitHub for a newer one at start and then once a day. The only request is the public list of this repository's releases, sent with the fixed User-Agent `popit-updater`; Popit adds nothing else to it (GitHub sees your IP address, as with any download). When one is found, Settings shows **Update and restart**: Popit downloads it, checks its SHA-256, swaps the exe and starts again.
 
 - **Settings → Check for updates** turns the check off. **Include pre-releases** also offers betas (`v1.2.0-beta.1`); pre-releases are marked as such on the Releases page.
 - A copy you built yourself never updates.
@@ -65,26 +78,14 @@ name = "GitHub"
 target = "https://github.com"
 ```
 
-If the file cannot be parsed, Popit shows the error and never overwrites it.
-
 ## Build
 
-Needs Rust 1.89 or newer (stable) with the MSVC toolchain.
-
-```
-cargo build --release
-```
-
-The binary is `target\release\popit.exe`. Checks: `cargo fmt --check`, `cargo clippy --release --all-targets -- -D warnings`, `cargo test`, `cargo deny check`.
-
-Releases are built by `.github/workflows/release.yml` when a `vX.Y.Z` tag (the version in `Cargo.toml`) is pushed; a tag with a dash (`vX.Y.Z-beta.1`) is a pre-release. Only that build has the updater switched on (`POPIT_UPDATE=1`).
+The build command is under [Install](#install). Checks, releases and the icon recipe are in [BUILDING.md](BUILDING.md).
 
 ## License
 
-MIT, see `LICENSE`. The licenses of the crates Popit is built from are attached to each release as `THIRD-PARTY-LICENSES.html`.
+MIT, see [LICENSE](LICENSE). The licenses of the crates Popit is built from are attached to each release as `THIRD-PARTY-LICENSES.html`.
 
-The exe icon is `assets/icon.ico`, built from `assets/icon.svg` with ImageMagick:
+## Security
 
-```
-magick -background none -density 1536 assets/icon.svg -define icon:auto-resize=256,64,48,32,24,16 assets/icon.ico
-```
+Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
