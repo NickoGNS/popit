@@ -4,11 +4,13 @@
 
 A small app drawer for the Windows taskbar. Pin it, click it, and a rounded grid of your apps pops up right above the click. Click an app to launch it; the drawer hides.
 
-Early (v0.1.0), one maintainer, no release yet: build from source until the first signed release.
+![The Popit drawer on a dark panel: two rows of app tiles, with the Tools folder open and its five apps in a panel under the row.](assets/drawer.png)
 
-Windows only. Developed on Windows 11; Windows 10 is untested. MIT licensed.
+> [!NOTE]
+> Early (v0.1.0), one maintainer, no release yet: build from source until the first signed release.
+> Windows only. Developed on Windows 11; Windows 10 is untested. MIT licensed.
 
-Popit is one exe, with no installer and no account. It stays running in the background so the drawer opens instantly, makes no network request except the optional [update check](#updates), and keeps its settings in one TOML file you can edit by hand. It does not search or index files and does not replace the Start menu: it is a grid of the apps you add. For search, use the Start menu.
+Popit is one exe, with no installer and no account. It stays running in the background, so the drawer is already loaded when you click. It makes no network request except the optional [update check](#updates), and its settings live in one TOML file you can edit by hand. The drawer holds only the apps you add. It does not search or index files and does not replace the Start menu, so use the Start menu for search.
 
 ## Install
 
@@ -28,12 +30,27 @@ Popit stays running in the background. Quit it from **Settings → Quit Popit**.
 
 ## Use
 
+### Drawer
+
 - Click an app to launch it. Esc or clicking elsewhere hides the drawer. With more apps than fit on the screen, the grid scrolls with the mouse wheel.
-- Right-click an app (drawer or Settings) for its action list: **Rename**, **Folder…**, **Pin to radial**, **Open file location** and **More options**. Esc or the back arrow closes the list. Rename and Folder take typed text (Enter saves, Esc cancels); **Folder** takes a name: apps sharing a name sit in one folder tile; an empty name takes the app out. **Open file location** selects the app in Explorer (a shortcut resolves to the file it points at). **More options** opens Windows' own right-click menu for the app, with whatever your shell extensions add.
-- Keys **1**–**9** open the matching tile of the drawer, counting from the top left: an app launches, a folder opens. **Ctrl+,** opens Settings.
+- Right-click an app (drawer or Settings) for its action list. Esc or the back arrow closes the list.
+  - **Rename** takes typed text: Enter saves, Esc cancels.
+  - **Folder…** takes a folder name, typed the same way (Enter saves, Esc cancels). Apps sharing a name sit in one folder tile; an empty name takes the app out.
+  - **Pin to radial** shows the app as a wedge in the [radial selector](#radial-selector).
+  - **Open file location** selects the app in Explorer (a shortcut resolves to the file it points at).
+  - **More options** opens Windows' own right-click menu for the app, with whatever your shell extensions add.
+- Keys **1** to **9** open the matching tile of the drawer, counting from the top left: an app launches, a folder opens. **Ctrl+,** opens Settings.
 - Click a folder tile to open its apps in a panel under its row; click it again to close.
-- Hold **Ctrl+Alt+Space** for the radial selector: it opens at the cursor with your pinned apps as wedges of a wheel (up to 12 wedges; a folder is one). Point at one and release the keys (or click) to launch it. Release with nothing pointed at, or press Esc, to close it.
+
+### Radial selector
+
+![The radial selector: a wheel of eight wedges around a center hub. The Tools folder wedge is lit and its three pinned apps fan out to the left, with Registry highlighted.](assets/radial.png)
+
+- Hold **Ctrl+Alt+Space**: the radial opens at the cursor with your pinned apps as wedges of a wheel (up to 12 wedges; a folder is one). Point at one and release the keys (or click) to launch it. Release with nothing pointed at, or press Esc, to close it.
 - A folder is one wedge, shown when something in it is pinned. Point at it and its pinned apps fan out past the wheel: move outward and point at one, then release.
+
+### Settings
+
 - The gear opens Settings: reorder or remove apps, **Add app…**, max columns, launch at login, open the config file.
 - While Settings is open you can drop files from Explorer onto the drawer to add them.
 
