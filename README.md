@@ -7,7 +7,7 @@ A small app drawer for the Windows taskbar. Pin it, click it, and a rounded grid
 ![The Popit drawer on a dark panel: two rows of app tiles, with the Tools folder open and its five apps in a panel under the row.](assets/drawer.png)
 
 > [!NOTE]
-> Early (v0.1.1), one maintainer. The exe is not code-signed yet, so Windows SmartScreen warns on first run.
+> Early (v0.1.2), one maintainer. The exe is not code-signed yet, so Windows SmartScreen warns on first run.
 > Windows only. Developed on Windows 11; Windows 10 is untested. MIT licensed.
 
 Windows gives you two ways to launch an app: a taskbar pin, which takes one slot per app, and the Start menu, which lists everything installed. Popit sits between them: one taskbar icon that opens only the apps you chose, grouped in folders, with a radial for the few you reach for all day.
