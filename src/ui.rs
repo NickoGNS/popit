@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 
 const MARGIN: f32 = 8.0;
+const BLANK_FRAME_SETTLE: Duration = Duration::from_millis(32);
 const ICON_PX: i32 = 64;
 const ICON_SIZE: f32 = 40.0;
 const SYMBOLS: &str = "Segoe MDL2 Assets";
@@ -70,6 +71,7 @@ pub struct Launcher {
     icon_colors: HashMap<Target, u32>,
     animate: bool,
     fade_epoch: u64,
+    blanked: bool,
     /// gpui has no hover transitions.
     hovered: Option<TileId>,
     glows: HashMap<TileId, Progress>,
@@ -119,6 +121,7 @@ impl Launcher {
             icon_colors: HashMap::new(),
             animate: true,
             fade_epoch: 0,
+            blanked: false,
             hovered: None,
             glows: HashMap::new(),
             glow_running: false,
@@ -257,6 +260,7 @@ impl Launcher {
             x: origin.x + side / 2,
             y: origin.y + side / 2,
         };
+        let was_shown = self.session.is_shown();
         if !self.session.open_radial(center, monitor.px_per_logical) {
             return;
         }
@@ -267,12 +271,21 @@ impl Launcher {
             r.open_progress = Progress::FULL;
         }
         let hwnd = self.hwnd;
-        cx.foreground_executor()
-            .spawn(async move { win::show_at(hwnd, origin, PhysicalSize { w: side, h: side }) })
-            .detach();
+        self.blanked = true;
         window.focus(&self.focus);
         cx.notify();
         cx.spawn(async move |this, cx| {
+            if was_shown {
+                cx.background_executor().timer(BLANK_FRAME_SETTLE).await;
+            }
+            cx.foreground_executor()
+                .spawn(async move { win::show_at(hwnd, origin, PhysicalSize { w: side, h: side }) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.blanked = false;
+                cx.notify();
+            })
+            .ok();
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(16))
@@ -374,10 +387,20 @@ impl Launcher {
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.reset_hover();
         self.session.hide(Instant::now());
+        cx.notify();
         let hwnd = self.hwnd;
-        cx.foreground_executor()
-            .spawn(async move { win::hide(hwnd) })
-            .detach();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(BLANK_FRAME_SETTLE).await;
+            if matches!(
+                this.update(cx, |this, _| this.session.is_shown()),
+                Ok(false)
+            ) {
+                cx.foreground_executor()
+                    .spawn(async move { win::hide(hwnd) })
+                    .await;
+            }
+        })
+        .detach();
     }
 
     fn place(&self, cx: &mut Context<Self>) {
@@ -1493,6 +1516,9 @@ impl Launcher {
 
 impl Render for Launcher {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.blanked || !self.session.is_shown() {
+            return div().into_any_element();
+        }
         if self.session.is_radial() {
             return self.render_radial(cx);
         }
