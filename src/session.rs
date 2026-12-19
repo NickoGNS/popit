@@ -186,6 +186,7 @@ pub struct Session {
     actions: Option<usize>,
     open_folder: Option<String>,
     status: Option<String>,
+    launching: Option<usize>,
 }
 
 impl Session {
@@ -199,6 +200,7 @@ impl Session {
             actions: None,
             open_folder: None,
             status: None,
+            launching: None,
         }
     }
 
@@ -285,6 +287,7 @@ impl Session {
 
     pub fn hide(&mut self, now: Instant) {
         self.visibility = self.visibility.hide(now);
+        self.launching = None;
     }
 
     pub fn open_drawer(&mut self) {
@@ -367,7 +370,23 @@ impl Session {
         }
     }
 
+    pub fn launching(&self) -> Option<usize> {
+        self.launching
+    }
+
+    pub fn try_begin_launch(&mut self, index: usize) -> bool {
+        self.launching.is_none() && {
+            self.launching = Some(index);
+            true
+        }
+    }
+
+    pub fn end_launch(&mut self) {
+        self.launching = None;
+    }
+
     pub fn fail_launch(&mut self, error: String) -> FailedIn {
+        self.launching = None;
         self.set_status(error);
         if self.is_radial() {
             self.view = View::Drawer;
@@ -732,5 +751,25 @@ mod tests {
         assert_eq!(s.fail_launch("no such file".into()), FailedIn::Drawer);
         assert!(s.is_shown());
         assert_eq!(s.status(), Some("no such file"));
+    }
+
+    #[test]
+    fn a_launch_in_flight_marks_its_tile_and_ignores_a_repeat() {
+        let (mut s, _) = open();
+        assert!(s.try_begin_launch(3), "first press starts the launch");
+        assert_eq!(s.launching(), Some(3), "the tile shows it is loading");
+        assert!(!s.try_begin_launch(3), "a second press waits for the first");
+        s.end_launch();
+        assert_eq!(s.launching(), None);
+        assert!(s.try_begin_launch(3));
+        s.fail_launch("no such file".into());
+        assert_eq!(s.launching(), None, "a failure clears it too");
+        assert!(s.try_begin_launch(3));
+        s.hide(Instant::now());
+        assert_eq!(
+            s.launching(),
+            None,
+            "a late result must not touch a closed or reopened popup"
+        );
     }
 }

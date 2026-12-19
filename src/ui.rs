@@ -567,17 +567,43 @@ impl Launcher {
         let Some(app) = self.config.apps.get(index) else {
             return;
         };
-        // Launch before hiding so the new app can take the foreground from us.
-        match win::launch(&app.target, app.args.as_deref()) {
-            Ok(()) => self.hide(cx),
-            Err(e) => {
-                if self.session.fail_launch(e) == FailedIn::Radial {
-                    self.anchor = win::cursor_pos();
-                    self.place(cx);
-                }
-                cx.notify();
-            }
+        if !self.session.try_begin_launch(index) {
+            return;
         }
+        let (target, args) = (app.target.clone(), app.args.clone());
+        let launching = cx
+            .background_executor()
+            .spawn(async move { win::launch(&target, args.as_deref()) });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = launching.await;
+            this.update(cx, |this, cx| {
+                // Hiding cleared it: the popup closed or reopened since, so leave it be.
+                if this.session.launching() != Some(index) {
+                    if let Err(e) = result {
+                        this.session.set_status(e);
+                        cx.notify();
+                    }
+                    return;
+                }
+                match result {
+                    // Hide only after the launch returns, so the new app can take the foreground from us.
+                    Ok(()) => {
+                        this.session.end_launch();
+                        this.hide(cx);
+                    }
+                    Err(e) => {
+                        if this.session.fail_launch(e) == FailedIn::Radial {
+                            this.anchor = win::cursor_pos();
+                            this.place(cx);
+                        }
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn add_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
@@ -1024,7 +1050,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let app = &self.config.apps[i];
-        cell(
+        let tile = cell(
             tile(
                 id,
                 self.icon(&app.target, ICON_SIZE),
@@ -1040,7 +1066,24 @@ impl Launcher {
                 MouseButton::Right,
                 cx.listener(move |this, _, _, cx| this.open_actions(i, cx)),
             ),
-        )
+        );
+        if self.session.launching() != Some(i) {
+            return tile;
+        }
+        let loading = div().child(tile);
+        if self.animate {
+            loading
+                .with_animation(
+                    ("launching", i),
+                    Animation::new(Duration::from_millis(1200))
+                        .repeat()
+                        .with_easing(pulsating_between(0.4, 0.8)),
+                    |el, d| el.opacity(d),
+                )
+                .into_any_element()
+        } else {
+            loading.opacity(0.5).into_any_element()
+        }
     }
 
     fn folder_panel(
@@ -1234,6 +1277,13 @@ impl Launcher {
                     label = Some((app.name.clone(), Some(name.clone())));
                 }
             }
+        }
+        if let Some(app) = self
+            .session
+            .launching()
+            .and_then(|i| self.config.apps.get(i))
+        {
+            label = Some((format!("Opening {}…", app.name), None));
         }
         let message = (n == 0).then_some("Right-click an app, then Pin");
         div()
