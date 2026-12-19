@@ -1,7 +1,7 @@
 use crate::config::{AppEntry, Config, ConfigFile, FolderName, Slot, Surface};
 use crate::layout::{self, Degrees, LogicalSize, PhysicalPoint, PhysicalSize};
 use crate::session::{
-    Blur, Edited, Editing, FailedIn, FanChildren, Progress, Session, Settle, Toggled, View,
+    Blur, Drag, Edited, Editing, FailedIn, FanChildren, Progress, Session, Settle, Toggled, View,
     ease_glows,
 };
 use crate::target::Target;
@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 
 const MARGIN: f32 = 8.0;
+/// How long tiles take to glide to their new cells after a drag swap.
+const SLIDE_TIME: Duration = Duration::from_millis(180);
+/// Logical pixels a pressed wedge must travel before it lifts.
+const DRAG_START: f32 = 6.0;
 const BLANK_FRAME_SETTLE: Duration = Duration::from_millis(32);
 const BLUR_POLL: Duration = Duration::from_millis(40);
 const ICON_PX: i32 = 64;
@@ -83,6 +87,12 @@ pub struct Launcher {
     available: Option<update::Release>,
     updating: bool,
     update_note: Option<String>,
+    /// Drawer drag: the payload it began with, and the tile as it stands now (it moves live).
+    drag: Option<(Slot, Slot)>,
+    /// Tiles still short of their new cell after a live reorder, as pixels, by (in panel, key).
+    slides: HashMap<(bool, String), (f32, f32)>,
+    slide_epoch: u64,
+    slide_until: Instant,
     _activation: Subscription,
 }
 
@@ -134,6 +144,10 @@ impl Launcher {
             available: None,
             updating: false,
             update_note: None,
+            drag: None,
+            slides: HashMap::new(),
+            slide_epoch: 0,
+            slide_until: Instant::now(),
             _activation: activation,
         };
         this.reload(cx);
@@ -304,7 +318,12 @@ impl Launcher {
 
     fn radial_tick(&mut self, cx: &mut Context<Self>) -> bool {
         if self.session.radial().is_some() && !win::key_down(win::RADIAL_KEY) {
-            self.finish_radial(cx);
+            if self.lifted() {
+                self.radial_release(cx);
+                self.hide(cx);
+            } else {
+                self.finish_radial(cx);
+            }
         }
         let slots = self.config.slots(Surface::Radial);
         let Some(radial) = self.session.radial_mut() else {
@@ -314,19 +333,115 @@ impl Launcher {
             Some(Slot::Folder(name)) => Some(name),
             _ => None,
         };
+        let dragging = radial.drag.is_some_and(|d| d.lifted);
         let fan = folder(radial.selected)
-            .map(|name| FanChildren(self.config.members(name, Surface::Radial).len()));
+            .filter(|_| !dragging)
+            .map(|name| FanChildren(self.config.members(name).len()));
         let mut moved = radial.point(win::cursor_pos(), slots.len(), fan);
         let open = radial
             .selected
-            .filter(|_| folder(radial.selected).is_some());
+            .filter(|_| folder(radial.selected).is_some() && !dragging);
         moved |= radial.step_fan(open);
         moved |= radial.step_open();
         moved |= radial.step_glow(radial.selected, slots.len(), !self.animate);
+        moved |= radial.step_slide(!self.animate);
+        moved |= self.drag_radial();
         if moved {
             cx.notify();
         }
         true
+    }
+
+    fn lifted(&self) -> bool {
+        self.session
+            .radial()
+            .is_some_and(|r| r.drag.is_some_and(|d| d.lifted))
+    }
+
+    /// A press on a wedge starts a possible drag; anywhere else it picks, as before.
+    fn radial_press(&mut self, cx: &mut Context<Self>) {
+        match self.session.radial_mut() {
+            Some(r) if r.fan_child.is_none() && r.selected.is_some() => {
+                r.drag = r.selected.map(|from| Drag {
+                    from,
+                    at: win::cursor_pos(),
+                    lifted: false,
+                });
+                cx.notify();
+            }
+            _ => self.finish_radial(cx),
+        }
+    }
+
+    /// Past a few pixels the wedge lifts and follows the cursor; crossing another app or
+    /// folder wedge swaps their places while the others slide over. Dropping on a folder
+    /// wedge files an app there instead (see `radial_release`).
+    fn drag_radial(&mut self) -> bool {
+        let cursor = win::cursor_pos();
+        let Some(r) = self.session.radial_mut() else {
+            return false;
+        };
+        let Some(mut d) = r.drag else {
+            return false;
+        };
+        if !d.lifted {
+            let dist = ((cursor.x - d.at.x) as f32).hypot((cursor.y - d.at.y) as f32);
+            if r.px_per_logical.logical_distance(dist) < DRAG_START {
+                return false;
+            }
+            d.lifted = true;
+            r.drag = Some(d);
+        }
+        let Some(to) = r.selected.filter(|&t| t != d.from) else {
+            return true;
+        };
+        let before = self.config.slots(Surface::Radial);
+        let files_into = matches!(
+            (before.get(d.from), before.get(to)),
+            (Some(Slot::App(i)), Some(Slot::Folder(g))) if !self.config.apps[*i].in_folder(g)
+        );
+        if files_into || !self.config.reorder_radial(d.from, to) {
+            return true;
+        }
+        let after = self.config.slots(Surface::Radial);
+        let n = after.len();
+        let Some(r) = self.session.radial_mut() else {
+            return true;
+        };
+        let old = std::mem::take(&mut r.slide);
+        r.slide = (0..n)
+            .map(|k| {
+                let was = before.iter().position(|s| *s == after[k]).unwrap_or(k);
+                let gap = layout::wedge_deg(was, n).0 - layout::wedge_deg(k, n).0;
+                old.get(was).copied().unwrap_or(0.0) + (gap + 540.0).rem_euclid(360.0) - 180.0
+            })
+            .collect();
+        r.drag = Some(Drag { from: to, ..d });
+        true
+    }
+
+    /// Mouse up: a press that never lifted is a click; a lifted wedge is dropped where it is.
+    fn radial_release(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = self.session.radial_mut() else {
+            return;
+        };
+        let Some(d) = r.drag.take() else {
+            return;
+        };
+        if !d.lifted {
+            self.finish_radial(cx);
+            return;
+        }
+        let slots = self.config.slots(Surface::Radial);
+        if let Some(to) = r.selected
+            && matches!(
+                (slots.get(d.from), slots.get(to)),
+                (Some(Slot::App(_)), Some(Slot::Folder(_)))
+            )
+        {
+            let _ = self.config.move_radial(d.from, to);
+        }
+        self.changed(cx);
     }
 
     fn finish_radial(&mut self, cx: &mut Context<Self>) {
@@ -412,6 +527,10 @@ impl Launcher {
     }
 
     pub fn hide(&mut self, cx: &mut Context<Self>) {
+        if self.drag.take().is_some() {
+            self.slides.clear();
+            self.session.saved(self.file.save(&self.config));
+        }
         self.reset_hover();
         self.session.hide(Instant::now());
         cx.notify();
@@ -439,7 +558,7 @@ impl Launcher {
                 let open = self
                     .session
                     .open_folder()
-                    .map(|f| self.config.members(f, Surface::Drawer).len());
+                    .map(|f| self.config.members(f).len());
                 layout::drawer_size(
                     self.config.slots(Surface::Drawer).len(),
                     self.config.max_columns,
@@ -551,7 +670,8 @@ impl Launcher {
         self.session.saved(self.file.save(&self.config));
         self.forget_missing_folder();
         self.load_icons(cx);
-        if self.session.is_shown() {
+        // The radial sits on the cursor, not at the drawer's anchor.
+        if self.session.is_shown() && !self.session.is_radial() {
             self.place(cx);
         }
         cx.notify();
@@ -560,7 +680,7 @@ impl Launcher {
     fn forget_missing_folder(&mut self) {
         let config = &self.config;
         self.session
-            .forget_missing_folder(|f| !config.members(f, Surface::Drawer).is_empty());
+            .forget_missing_folder(|f| !config.members(f).is_empty());
     }
 
     fn load_icons(&mut self, cx: &mut Context<Self>) {
@@ -787,6 +907,147 @@ impl Launcher {
         self.session.toggle_folder(name);
         self.place(cx);
         cx.notify();
+    }
+
+    fn toggle_folder_pin(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.config.toggle_folder_pin(name) {
+            self.changed(cx);
+            self.session.set_status(if self.config.folder_pinned(name) {
+                format!("{name} pinned to the radial")
+            } else {
+                format!("{name} unpinned from the radial")
+            });
+        } else {
+            self.session.set_status(format!(
+                "Radial full ({} wedges): unpin one first",
+                layout::max_wedges()
+            ));
+        }
+        cx.notify();
+    }
+
+    /// The dragged tile crossed another: swap their places now, and slide the tiles over.
+    fn drag_over_slot(&mut self, payload: Slot, onto: &Slot, cx: &mut Context<Self>) {
+        if self.drag.as_ref().is_none_or(|(p, _)| *p != payload) {
+            self.drag = Some((payload.clone(), payload));
+        }
+        let Some((origin, cur)) = self.drag.clone() else {
+            return;
+        };
+        let files_into = matches!((&cur, onto), (Slot::App(_), Slot::Folder(_)));
+        // The tiles still gliding would read as the target and swap straight back.
+        if cur == *onto || files_into || Instant::now() < self.slide_until {
+            return;
+        }
+        let before = self.cells();
+        if !self.config.move_slot(&cur, onto) {
+            return;
+        }
+        let now = match (&cur, onto) {
+            (Slot::App(_), Slot::App(j)) => Slot::App(*j),
+            _ => cur,
+        };
+        self.drag = Some((origin, now));
+        self.forget_missing_folder();
+        let (cw, ch) = (layout::CELL_W, layout::CELL_H);
+        self.slides = self
+            .cells()
+            .into_iter()
+            .filter_map(|(key, (c, r))| {
+                let &(oc, or) = before.get(&key)?;
+                ((oc, or) != (c, r)).then_some({
+                    (
+                        key,
+                        ((oc as f32 - c as f32) * cw, (or as f32 - r as f32) * ch),
+                    )
+                })
+            })
+            .collect();
+        self.slide_epoch += 1;
+        if self.animate {
+            self.slide_until = Instant::now() + SLIDE_TIME;
+        }
+        self.place(cx);
+        cx.notify();
+    }
+
+    /// Where each drawer tile sits (column, row), per grid, by what the tile is.
+    fn cells(&self) -> HashMap<(bool, String), (usize, usize)> {
+        let slots = self.config.slots(Surface::Drawer);
+        let (cols, _) = layout::grid(slots.len(), self.config.max_columns);
+        let cols = cols.max(1);
+        let mut out: HashMap<_, _> = slots
+            .iter()
+            .enumerate()
+            .map(|(k, s)| ((false, self.config.slot_key(s)), (k % cols, k / cols)))
+            .collect();
+        if let Some(folder) = self.session.open_folder() {
+            for (k, i) in self.config.members(folder).into_iter().enumerate() {
+                let key = self.config.slot_key(&Slot::App(i));
+                out.insert((true, key), (k % cols, k / cols));
+            }
+        }
+        out
+    }
+
+    /// Mouse up after a drag: drop on a folder files the app there, then save the order.
+    fn end_drag(&mut self, onto: Option<&Slot>, cx: &mut Context<Self>) {
+        let Some((_, cur)) = self.drag.take() else {
+            return;
+        };
+        self.slides.clear();
+        if let Some(onto) = onto
+            && matches!((&cur, onto), (Slot::App(_), Slot::Folder(_)))
+        {
+            let _ = self.config.move_slot(&cur, onto);
+        }
+        self.changed(cx);
+    }
+
+    /// Wraps a tile that is still gliding to its new cell.
+    fn sliding(&self, tile: AnyElement, in_panel: bool, key: String) -> AnyElement {
+        let Some(&(dx, dy)) = self.slides.get(&(in_panel, key.clone())) else {
+            return tile;
+        };
+        div()
+            .relative()
+            .w(px(layout::CELL_W))
+            .h(px(layout::CELL_H))
+            .flex_none()
+            .child(tile)
+            .with_animation(
+                ElementId::Name(format!("slide-{}-{in_panel}-{key}", self.slide_epoch).into()),
+                Animation::new(SLIDE_TIME).with_easing(ease_out),
+                move |el, d| el.left(px(dx * (1.0 - d))).top(px(dy * (1.0 - d))),
+            )
+            .into_any_element()
+    }
+
+    /// Drag an app or folder tile: it dims where it was while the others make room,
+    /// and dropping an app on a folder tile files it there.
+    fn draggable(
+        &self,
+        tile: Stateful<Div>,
+        slot: Slot,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (over, drop_on) = (slot.clone(), slot.clone());
+        let held = self.drag.as_ref().is_some_and(|(_, cur)| *cur == slot);
+        let folder = matches!(slot, Slot::Folder(_));
+        tile.on_drag(slot, move |_, _, _, cx| {
+            cx.new(|_| DragGhost(label.clone()))
+        })
+        .when(held, |t| t.opacity(0.3))
+        .when(folder, |t| {
+            t.drag_over::<Slot>(|s, _, _, _| s.border_2().border_color(rgb(BLUE)))
+        })
+        .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<Slot>, _, cx| {
+            if e.bounds.contains(&e.event.position) {
+                this.drag_over_slot(e.drag(cx).clone(), &over, cx);
+            }
+        }))
+        .on_drop(cx.listener(move |this, _: &Slot, _, cx| this.end_drag(Some(&drop_on), cx)))
     }
 
     fn toggle_pin(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1048,7 +1309,7 @@ impl Launcher {
         let tile = match slot {
             Slot::App(i) => self.app_tile(("app", *i), *i, CHIP, editing, cx),
             Slot::Folder(name) => {
-                let members = self.config.members(name, Surface::Drawer);
+                let members = self.config.members(name);
                 let target = name.clone();
                 let id = ("folder", index);
                 let glow = if open == Some(name.as_str()) {
@@ -1056,21 +1317,36 @@ impl Launcher {
                 } else {
                     self.glow(id)
                 };
+                let pin_target = name.clone();
                 cell(
-                    tile(
-                        id,
-                        self.folder_glyph(&members, ICON_SIZE).into_any_element(),
+                    self.draggable(
+                        tile(
+                            id,
+                            self.folder_glyph(&members, ICON_SIZE).into_any_element(),
+                            name.clone(),
+                            BLUE,
+                            FOLDER_TILE,
+                            glow,
+                        )
+                        .on_hover(cx.listener(move |this, over, _, cx| this.hover(id, *over, cx)))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.toggle_folder(&target, cx)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, _, cx| {
+                                this.toggle_folder_pin(&pin_target, cx)
+                            }),
+                        ),
+                        Slot::Folder(name.clone()),
                         name.clone(),
-                        BLUE,
-                        FOLDER_TILE,
-                        glow,
-                    )
-                    .on_hover(cx.listener(move |this, over, _, cx| this.hover(id, *over, cx)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&target, cx))),
+                        cx,
+                    ),
                 )
             }
         };
-        self.entering(tile, index)
+        let key = self.config.slot_key(slot);
+        self.sliding(self.entering(tile, index), false, key)
     }
 
     /// A new opening is a new id, so it plays again; hovering re-renders without replaying it.
@@ -1107,20 +1383,25 @@ impl Launcher {
     ) -> AnyElement {
         let app = &self.config.apps[i];
         let tile = cell(
-            tile(
-                id,
-                self.icon(&app.target, ICON_SIZE),
+            self.draggable(
+                tile(
+                    id,
+                    self.icon(&app.target, ICON_SIZE),
+                    app.name.clone(),
+                    self.color_of(app),
+                    base,
+                    self.glow(id),
+                )
+                .when(editing == Some(i), |d| d.border_2().border_color(rgb(WARN)))
+                .on_hover(cx.listener(move |this, over, _, cx| this.hover(id, *over, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.launch(i, cx)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| this.open_actions(i, cx)),
+                ),
+                Slot::App(i),
                 app.name.clone(),
-                self.color_of(app),
-                base,
-                self.glow(id),
-            )
-            .when(editing == Some(i), |d| d.border_2().border_color(rgb(WARN)))
-            .on_hover(cx.listener(move |this, over, _, cx| this.hover(id, *over, cx)))
-            .on_click(cx.listener(move |this, _, _, cx| this.launch(i, cx)))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, _, cx| this.open_actions(i, cx)),
+                cx,
             ),
         );
         if self.session.launching() != Some(i) {
@@ -1151,9 +1432,12 @@ impl Launcher {
     ) -> AnyElement {
         let cells: Vec<AnyElement> = self
             .config
-            .members(name, Surface::Drawer)
+            .members(name)
             .into_iter()
-            .map(|i| self.app_tile(("member", i), i, CHIP, editing, cx))
+            .map(|i| {
+                let tile = self.app_tile(("member", i), i, CHIP, editing, cx);
+                self.sliding(tile, true, self.config.slot_key(&Slot::App(i)))
+            })
             .collect();
         div()
             .px(px(layout::PADDING - layout::PANEL_PAD))
@@ -1200,6 +1484,13 @@ impl Launcher {
         };
         let (selected, fan_child, fan_folder) =
             (radial.selected, radial.fan_child, radial.fan_folder);
+        let lifted = radial.drag.filter(|d| d.lifted).map(|d| d.from);
+        let slide = radial.slide.clone();
+        let pointer = {
+            let c = win::cursor_pos();
+            let to = |d: i32| radial.px_per_logical.logical_distance(d as f32);
+            (to(c.x - radial.center.x), to(c.y - radial.center.y))
+        };
         let t = 1.0 - (1.0 - radial.fan_progress.get()).powi(3);
         let appear = 1.0 - (1.0 - radial.open_progress.get()).powi(3);
         let grow = 0.8 + 0.2 * appear;
@@ -1226,7 +1517,8 @@ impl Launcher {
                 .into_any_element()
         };
         for (k, slot) in slots.iter().enumerate() {
-            let mid = layout::wedge_deg(k, n);
+            let mid = Degrees(layout::wedge_deg(k, n).0 + slide.get(k).copied().unwrap_or(0.0));
+            let dragged = lifted == Some(k);
             let half_span = if n == 1 {
                 180.0
             } else {
@@ -1247,8 +1539,7 @@ impl Launcher {
                     }
                 }
                 Slot::Folder(name) => {
-                    let glyph =
-                        self.folder_glyph(&self.config.members(name, Surface::Radial), 36.0);
+                    let glyph = self.folder_glyph(&self.config.members(name), 36.0);
                     if on {
                         label = Some((name.clone(), None));
                     }
@@ -1274,20 +1565,37 @@ impl Launcher {
                 mid,
                 half_span,
                 mix(CHIP, lit, g),
-                appear,
+                if dragged { appear * 0.3 } else { appear },
                 (shift * sin, -shift * cos),
             ));
-            marks.push(place_at(
-                mid,
-                layout::RADIAL_RING * grow + shift,
-                layout::WEDGE_ICON,
-                glyph,
-            ));
+            if dragged {
+                // Its place stays open as a ghost while the lifted icon follows the cursor.
+                let size = layout::WEDGE_ICON + 8.0;
+                marks.push(
+                    div()
+                        .absolute()
+                        .left(px(half + pointer.0 - size / 2.0))
+                        .top(px(half + pointer.1 - size / 2.0))
+                        .size(px(size))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(glyph)
+                        .into_any_element(),
+                );
+            } else {
+                marks.push(place_at(
+                    mid,
+                    layout::RADIAL_RING * grow + shift,
+                    layout::WEDGE_ICON,
+                    glyph,
+                ));
+            }
         }
         if let Some(Slot::Folder(name)) = fan_folder.and_then(|s| slots.get(s))
             && t > 0.0
         {
-            let members = self.config.members(name, Surface::Radial);
+            let members = self.config.members(name);
             let m = members.len();
             let base = layout::wedge_deg(fan_folder.unwrap_or(0), n);
             let span = layout::fan_step_deg(m);
@@ -1341,6 +1649,13 @@ impl Launcher {
         {
             label = Some((format!("Opening {}…", app.name), None));
         }
+        if let Some(slot) = lifted.and_then(|k| slots.get(k)) {
+            let name = match slot {
+                Slot::App(i) => &self.config.apps[*i].name,
+                Slot::Folder(name) => name,
+            };
+            label = Some((format!("Moving {name}\u{2026}"), None));
+        }
         let message = (n == 0).then_some("Right-click an app, then Pin");
         div()
             .id("radial")
@@ -1353,7 +1668,11 @@ impl Launcher {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_radial(cx)),
+                cx.listener(|this, _, _, cx| this.radial_press(cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.radial_release(cx)),
             )
             .size(px(full))
             .relative()
@@ -1740,6 +2059,10 @@ impl Render for Launcher {
                     }
                 }
             }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_drag(None, cx)),
+            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.session.dropped();
                 win::focus(win::hwnd(window));
@@ -1812,6 +2135,21 @@ fn tile(
                 .truncate()
                 .child(name),
         )
+}
+
+struct DragGhost(String);
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded(px(RADIUS_MD))
+            .bg(rgb(HOVER))
+            .text_color(rgb(TEXT))
+            .text_sm()
+            .child(self.0.clone())
+    }
 }
 
 struct Wedge {

@@ -12,6 +12,12 @@ pub struct Config {
     pub launch_at_login: bool,
     pub check_updates: bool,
     pub prerelease_updates: bool,
+    // Plain values stay above `apps`: TOML wants them before the `[[apps]]` tables.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pinned_folders: Vec<String>,
+    /// Radial wedge order as `slot_key`s; wedges not listed follow in drawer order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub radial_order: Vec<String>,
     pub apps: Vec<AppEntry>,
 }
 
@@ -22,6 +28,8 @@ impl Default for Config {
             launch_at_login: false,
             check_updates: true,
             prerelease_updates: false,
+            pinned_folders: Vec::new(),
+            radial_order: Vec::new(),
             apps: Vec::new(),
         }
     }
@@ -31,12 +39,6 @@ impl Default for Config {
 pub enum Surface {
     Drawer,
     Radial,
-}
-
-impl Surface {
-    fn shows(self, app: &AppEntry) -> bool {
-        self == Self::Drawer || app.pinned
-    }
 }
 
 impl Config {
@@ -68,6 +70,7 @@ impl Config {
         let ok = i < self.apps.len();
         if ok {
             self.apps.remove(i);
+            self.prune_folders();
         }
         ok
     }
@@ -147,45 +150,173 @@ impl Config {
         let next = FolderName::new(name);
         let changed = app.folder != next;
         app.folder = next;
+        self.prune_folders();
         changed
+    }
+
+    /// A folder with no apps left forgets its pin, so a new folder of that name starts unpinned.
+    fn prune_folders(&mut self) {
+        let apps = &self.apps;
+        self.pinned_folders
+            .retain(|f| apps.iter().any(|a| a.in_folder(f)));
+    }
+
+    #[must_use = "false: nothing changed, so nothing to save"]
+    pub fn toggle_folder_pin(&mut self, name: &str) -> bool {
+        if let Some(k) = self.pinned_folders.iter().position(|f| f == name) {
+            self.pinned_folders.remove(k);
+            return true;
+        }
+        if self.members(name).is_empty() {
+            return false;
+        }
+        self.pinned_folders.push(name.to_string());
+        if self.slots(Surface::Radial).len() > max_wedges() {
+            self.pinned_folders.pop();
+            return false;
+        }
+        true
+    }
+
+    pub fn folder_pinned(&self, name: &str) -> bool {
+        self.pinned_folders.iter().any(|f| f == name)
     }
 
     pub fn slots(&self, surface: Surface) -> Vec<Slot> {
         let mut slots: Vec<Slot> = Vec::new();
-        for (i, app) in self.apps.iter().enumerate() {
-            if !surface.shows(app) {
-                continue;
+        let mut add = |slot: Slot| {
+            if !slots.contains(&slot) {
+                slots.push(slot);
             }
-            match &app.folder {
-                None => slots.push(Slot::App(i)),
-                Some(name) => {
-                    let name = name.as_str();
-                    if !slots
-                        .iter()
-                        .any(|s| matches!(s, Slot::Folder(n) if n == name))
-                    {
-                        slots.push(Slot::Folder(name.to_string()));
+        };
+        for (i, app) in self.apps.iter().enumerate() {
+            let folder = app.folder.as_ref().map(FolderName::as_str);
+            match surface {
+                Surface::Drawer => add(match folder {
+                    None => Slot::App(i),
+                    Some(f) => Slot::Folder(f.to_string()),
+                }),
+                // A pinned app is its own wedge even inside a folder; a pinned folder is one wedge.
+                Surface::Radial => {
+                    if app.pinned {
+                        add(Slot::App(i));
+                    }
+                    if let Some(f) = folder.filter(|f| self.folder_pinned(f)) {
+                        add(Slot::Folder(f.to_string()));
                     }
                 }
             }
         }
+        if surface == Surface::Radial {
+            slots.sort_by_key(|s| {
+                let key = self.slot_key(s);
+                self.radial_order
+                    .iter()
+                    .position(|k| *k == key)
+                    .unwrap_or(usize::MAX)
+            });
+        }
         slots
+    }
+
+    /// Identity of a wedge in `radial_order`; no real target starts with `folder:`.
+    pub fn slot_key(&self, slot: &Slot) -> String {
+        match slot {
+            Slot::App(i) => self.apps[*i].target.as_str().to_string(),
+            Slot::Folder(name) => format!("folder:{name}"),
+        }
     }
 
     pub fn radial_target(&self, slot: Option<usize>, fan_child: Option<usize>) -> Option<usize> {
         match self.slots(Surface::Radial).get(slot?)? {
             Slot::App(i) => Some(*i),
-            Slot::Folder(name) => self.members(name, Surface::Radial).get(fan_child?).copied(),
+            Slot::Folder(name) => self.members(name).get(fan_child?).copied(),
         }
     }
 
-    pub fn members(&self, folder: &str, surface: Surface) -> Vec<usize> {
+    pub fn members(&self, folder: &str) -> Vec<usize> {
         (0..self.apps.len())
-            .filter(|&i| {
-                let app = &self.apps[i];
-                app.in_folder(folder) && surface.shows(app)
-            })
+            .filter(|&i| self.apps[i].in_folder(folder))
             .collect()
+    }
+
+    /// Drawer drop: an app takes the target app's place and folder, or joins the target folder;
+    /// a folder moves all its apps next to the target.
+    #[must_use = "false: nothing changed, so nothing to save"]
+    pub fn move_slot(&mut self, from: &Slot, onto: &Slot) -> bool {
+        let len = self.apps.len();
+        match (from, onto) {
+            (Slot::App(i), Slot::Folder(g)) => *i < len && self.set_folder(*i, g),
+            (Slot::App(i), Slot::App(j)) => {
+                if i == j || *i >= len || *j >= len {
+                    return false;
+                }
+                let folder = self.apps[*j].folder.clone();
+                let mut app = self.apps.remove(*i);
+                app.folder = folder;
+                self.apps.insert(*j, app);
+                self.prune_folders();
+                true
+            }
+            (Slot::Folder(f), _) => {
+                let region = match onto {
+                    Slot::App(j) => match self.apps.get(*j).and_then(|a| a.folder.clone()) {
+                        Some(g) => self.members(g.as_str()),
+                        None => vec![*j],
+                    },
+                    Slot::Folder(g) => self.members(g),
+                };
+                let members = self.members(f);
+                if members.is_empty()
+                    || region.iter().any(|r| *r >= len || members.contains(r))
+                    || region.is_empty()
+                {
+                    return false;
+                }
+                let (first, last) = (region[0], region[region.len() - 1]);
+                let at = if members[0] < first {
+                    last + 1 - members.iter().filter(|&&m| m <= last).count()
+                } else {
+                    first - members.iter().filter(|&&m| m < first).count()
+                };
+                let moved: Vec<AppEntry> = members.iter().map(|&m| self.apps[m].clone()).collect();
+                for &m in members.iter().rev() {
+                    self.apps.remove(m);
+                }
+                self.apps.splice(at..at, moved);
+                true
+            }
+        }
+    }
+
+    /// Radial drop, by wedge index: reorder, or an app dropped on a folder wedge joins that folder.
+    #[must_use = "false: nothing changed, so nothing to save"]
+    pub fn move_radial(&mut self, from: usize, to: usize) -> bool {
+        let slots = self.slots(Surface::Radial);
+        if from == to || from >= slots.len() || to >= slots.len() {
+            return false;
+        }
+        if let (Slot::App(i), Slot::Folder(g)) = (&slots[from], &slots[to])
+            && !self.apps[*i].in_folder(g)
+        {
+            self.apps[*i].pinned = false;
+            return self.set_folder(*i, g);
+        }
+        self.reorder_radial(from, to)
+    }
+
+    /// Moves a wedge to another wedge's place and remembers the order.
+    #[must_use = "false: nothing changed, so nothing to save"]
+    pub fn reorder_radial(&mut self, from: usize, to: usize) -> bool {
+        let slots = self.slots(Surface::Radial);
+        if from == to || from >= slots.len() || to >= slots.len() {
+            return false;
+        }
+        let mut keys: Vec<String> = slots.iter().map(|s| self.slot_key(s)).collect();
+        let key = keys.remove(from);
+        keys.insert(to, key);
+        self.radial_order = keys;
+        true
     }
 
     #[must_use = "false: nothing changed, so nothing to save"]
@@ -408,6 +539,8 @@ mod tests {
             launch_at_login: true,
             check_updates: false,
             prerelease_updates: true,
+            pinned_folders: vec!["Work".into()],
+            radial_order: vec!["folder:Work".into(), r"C:\Apps\Tool.lnk".into()],
             apps: vec![
                 AppEntry {
                     name: "Notepad".into(),
@@ -440,22 +573,25 @@ mod tests {
             c.slots(Surface::Drawer),
             [Slot::Folder("Work".into()), Slot::App(1), Slot::App(3)]
         );
-        assert_eq!(c.members("Work", Surface::Drawer), [0, 2]);
-        c.apps[2].pinned = true;
+        assert_eq!(c.members("Work"), [0, 2]);
+        assert!(c.toggle_folder_pin("Work"));
         c.apps[3].pinned = true;
         assert_eq!(
             c.slots(Surface::Radial),
             [Slot::Folder("Work".into()), Slot::App(3)]
         );
-        assert_eq!(c.members("Work", Surface::Radial), [2]);
         assert_eq!(c.radial_target(Some(1), None), Some(3));
         assert_eq!(
             c.radial_target(Some(0), None),
             None,
             "a folder alone launches nothing"
         );
-        assert_eq!(c.radial_target(Some(0), Some(0)), Some(2));
-        assert_eq!(c.radial_target(Some(0), Some(1)), None);
+        assert_eq!(
+            c.radial_target(Some(0), Some(1)),
+            Some(2),
+            "the whole folder fans out"
+        );
+        assert_eq!(c.radial_target(Some(0), Some(2)), None);
         assert_eq!(c.radial_target(None, None), None);
         assert!(c.set_folder(0, ""));
         assert!(c.set_folder(2, ""));
@@ -586,9 +722,107 @@ mod tests {
         let mut c = many(3 * max_wedges());
         for i in 0..c.apps.len() {
             assert!(c.set_folder(i, "All"));
-            assert!(c.toggle_pin(i));
         }
+        assert!(c.toggle_folder_pin("All"));
         assert_eq!(c.slots(Surface::Radial).len(), 1);
+        assert_eq!(c.members("All").len(), 3 * max_wedges());
+    }
+
+    #[test]
+    fn a_pinned_app_in_a_folder_is_its_own_wedge_and_a_pinned_folder_is_one() {
+        let mut c = three();
+        assert!(c.set_folder(0, "Dev") && c.set_folder(1, "Dev"));
+        assert!(c.toggle_pin(1));
+        assert_eq!(c.slots(Surface::Radial), [Slot::App(1)]);
+        assert!(c.toggle_folder_pin("Dev"));
+        assert!(!c.toggle_folder_pin("Nope"), "no such folder");
+        assert_eq!(
+            c.slots(Surface::Radial),
+            [Slot::Folder("Dev".into()), Slot::App(1)],
+            "both wedges, in drawer order"
+        );
+        assert!(c.toggle_folder_pin("Dev"), "unpin");
+        assert_eq!(c.slots(Surface::Radial), [Slot::App(1)]);
+    }
+
+    #[test]
+    fn an_emptied_folder_forgets_its_pin() {
+        let mut c = three();
+        assert!(c.set_folder(0, "Dev"));
+        assert!(c.toggle_folder_pin("Dev"));
+        assert!(c.set_folder(0, ""));
+        assert!(c.pinned_folders.is_empty());
+        assert!(c.set_folder(0, "Dev"));
+        assert!(c.slots(Surface::Radial).is_empty());
+    }
+
+    #[test]
+    fn dragging_in_the_drawer_reorders_and_files_apps() {
+        let mut c = three();
+        assert!(c.set_folder(1, "Dev"));
+        // a onto the Dev folder tile: joins it
+        assert!(c.move_slot(&Slot::App(0), &Slot::Folder("Dev".into())));
+        assert_eq!(c.members("Dev"), [0, 1]);
+        assert!(
+            !c.move_slot(&Slot::App(0), &Slot::Folder("Dev".into())),
+            "already in"
+        );
+        // c onto b (in the open panel): takes b's place and folder
+        assert!(c.move_slot(&Slot::App(2), &Slot::App(1)));
+        assert_eq!(names(&c), ["a", "c", "b"]);
+        assert_eq!(c.members("Dev"), [0, 1, 2]);
+        // b onto nothing-in-folder: a loose app would need one; add one
+        assert!(c.add_apps([app("d")]));
+        assert!(c.move_slot(&Slot::App(2), &Slot::App(3)));
+        assert_eq!(names(&c), ["a", "c", "d", "b"]);
+        assert!(
+            c.apps[3].folder.is_none(),
+            "dropped on a loose app: leaves the folder"
+        );
+        assert!(!c.move_slot(&Slot::App(3), &Slot::App(3)));
+        assert!(!c.move_slot(&Slot::App(9), &Slot::App(0)), "stale index");
+    }
+
+    #[test]
+    fn dragging_a_folder_moves_all_its_apps_as_a_block() {
+        let mut c = three();
+        assert!(c.add_apps([app("d")]));
+        assert!(c.set_folder(0, "Dev") && c.set_folder(2, "Dev"));
+        // forward: Dev (a,c) lands after d
+        assert!(c.move_slot(&Slot::Folder("Dev".into()), &Slot::App(3)));
+        assert_eq!(names(&c), ["b", "d", "a", "c"]);
+        // backward: onto b
+        assert!(c.move_slot(&Slot::Folder("Dev".into()), &Slot::App(0)));
+        assert_eq!(names(&c), ["a", "c", "b", "d"]);
+        assert!(
+            !c.move_slot(&Slot::Folder("Dev".into()), &Slot::Folder("Dev".into())),
+            "onto itself"
+        );
+        assert!(!c.move_slot(&Slot::Folder("Nope".into()), &Slot::App(0)));
+    }
+
+    #[test]
+    fn dragging_in_the_radial_reorders_and_an_app_dropped_on_a_folder_joins_it() {
+        let mut c = three();
+        for app in &mut c.apps {
+            app.pinned = true;
+        }
+        assert!(c.move_radial(2, 0));
+        assert_eq!(
+            c.slots(Surface::Radial),
+            [Slot::App(2), Slot::App(0), Slot::App(1)]
+        );
+        assert!(!c.move_radial(1, 1) && !c.move_radial(0, 9));
+        assert!(c.set_folder(0, "Dev"));
+        assert!(c.toggle_folder_pin("Dev"));
+        let slots = c.slots(Surface::Radial);
+        let app_b = slots.iter().position(|s| *s == Slot::App(1)).unwrap();
+        let dev = slots
+            .iter()
+            .position(|s| matches!(s, Slot::Folder(_)))
+            .unwrap();
+        assert!(c.move_radial(app_b, dev));
+        assert!(c.apps[1].in_folder("Dev") && !c.apps[1].pinned);
     }
 
     #[test]

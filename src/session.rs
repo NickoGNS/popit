@@ -39,9 +39,35 @@ pub struct Radial {
     pub fan_progress: Progress,
     pub open_progress: Progress,
     pub glow: Vec<Progress>,
+    /// A press on a wedge: a click launches it, a drag lifts it and reorders live.
+    pub drag: Option<Drag>,
+    /// Degrees each wedge is still short of its place, easing to 0 after a reorder.
+    pub slide: Vec<f32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Drag {
+    /// Wedge being dragged: follows it as it passes the others.
+    pub from: usize,
+    pub at: PhysicalPoint,
+    pub lifted: bool,
 }
 
 impl Radial {
+    /// One frame of the slide; false once every wedge is home.
+    pub fn step_slide(&mut self, instant: bool) -> bool {
+        let mut moving = false;
+        for s in &mut self.slide {
+            if instant || s.abs() < 0.05 {
+                *s = 0.0;
+            } else {
+                *s *= 0.72;
+                moving = true;
+            }
+        }
+        moving
+    }
+
     pub fn point(&mut self, cursor: PhysicalPoint, slots: usize, fan: Option<FanChildren>) -> bool {
         let dist = ((cursor.x - self.center.x) as f32).hypot((cursor.y - self.center.y) as f32);
         match fan {
@@ -362,6 +388,8 @@ impl Session {
             fan_progress: Progress::ZERO,
             open_progress: Progress::ZERO,
             glow: Vec::new(),
+            drag: None,
+            slide: Vec::new(),
         });
         self.clear_modes();
         true
@@ -458,6 +486,35 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn a_slid_wedge_eases_home_and_stops() {
+        let mut r = Radial {
+            center: pt(0, 0),
+            px_per_logical: PxPerLogical(1.0),
+            selected: None,
+            fan_child: None,
+            fan_folder: None,
+            fan_progress: Progress::ZERO,
+            open_progress: Progress::FULL,
+            glow: Vec::new(),
+            drag: None,
+            slide: vec![90.0, -45.0, 0.0],
+        };
+        assert!(r.step_slide(false));
+        assert!(r.slide[0] > 0.0 && r.slide[0] < 90.0 && r.slide[1] < 0.0);
+        let mut frames = 0;
+        while r.step_slide(false) {
+            frames += 1;
+            assert!(frames < 60, "never settles");
+        }
+        assert_eq!(r.slide, [0.0, 0.0, 0.0]);
+        r.slide = vec![30.0];
+        assert!(
+            !r.step_slide(true) && r.slide == [0.0],
+            "no animation: home at once"
+        );
+    }
+
+    #[test]
     fn the_cursor_picks_a_wedge_then_a_child_then_a_wedge_again() {
         let mut r = Radial {
             center: pt(500, 500),
@@ -468,6 +525,8 @@ mod tests {
             fan_progress: Progress::ZERO,
             open_progress: Progress::FULL,
             glow: Vec::new(),
+            drag: None,
+            slide: Vec::new(),
         };
         let at = |deg: f32, dist: f32| {
             let (sin, cos) = deg.to_radians().sin_cos();
