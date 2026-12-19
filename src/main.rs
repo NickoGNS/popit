@@ -32,7 +32,7 @@ fn main() {
     };
     let config_path = config::default_path().expect("Windows always has %APPDATA%");
 
-    Application::new().run(move |cx: &mut App| {
+    gpui_platform::application().run(move |cx: &mut App| {
         let (tx, rx) = futures::channel::mpsc::unbounded();
         let radial_tx = tx.clone();
         let radial_error = win::listen_radial_hotkey(move || {
@@ -62,25 +62,27 @@ fn main() {
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         };
-        let window = cx
-            .open_window(options, |window, cx| {
-                cx.new(|cx| Launcher::new(config_path, radial_error, window, cx))
-            })
-            .expect("failed to open the drawer window");
-        window
-            .update(cx, |launcher, window, cx| {
-                // gpui quits when its last window closes, so Alt+F4 hides instead.
-                let entity = cx.entity().downgrade();
-                window.on_window_should_close(cx, move |_, cx| {
-                    entity.update(cx, |launcher, cx| launcher.hide(cx)).ok();
-                    false
-                });
-                launcher.listen(rx, window, cx);
-                launcher.watch_for_updates(cx);
-                if start == win::Start::Shown {
-                    launcher.toggle(window, cx);
-                }
-            })
-            .ok();
+        let open = cx.open_window(options, |window, cx| {
+            cx.new(|cx| Launcher::new(config_path, radial_error, window, cx))
+        });
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let window = open.await.expect("failed to open the drawer window");
+            window
+                .update(cx, |launcher, window, cx| {
+                    // gpui quits when its last window closes, so Alt+F4 hides instead.
+                    let entity = cx.entity().downgrade();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        entity.update(cx, |launcher, cx| launcher.hide(cx)).ok();
+                        false
+                    });
+                    launcher.listen(rx, window, cx);
+                    launcher.watch_for_updates(cx);
+                    if start == win::Start::Shown {
+                        launcher.toggle(window, cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
     });
 }

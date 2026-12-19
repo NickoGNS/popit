@@ -9,7 +9,8 @@ publish = false
 
 [dependencies]
 futures = "0.3"
-gpui = "0.2.2"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
 image = { version = "0.25", default-features = false }
 raw-window-handle = "0.6"
 semver = "1"

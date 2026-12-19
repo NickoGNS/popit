@@ -272,7 +272,7 @@ impl Launcher {
         }
         let hwnd = self.hwnd;
         self.blanked = true;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             if was_shown {
@@ -349,7 +349,7 @@ impl Launcher {
         self.animate = win::animations_enabled();
         self.fade_epoch += 1;
         self.place(cx);
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1783,7 +1783,7 @@ impl Wedge {
         rgba(self.rgb << 8 | (self.alpha * 255.0) as u32)
     }
 
-    fn path(&self, center: gpui::Point<Pixels>) -> Option<Path<Pixels>> {
+    fn path(&self, center: gpui::Point<Pixels>) -> Option<Path> {
         let at = |r: f32, deg: f32| {
             let (sin, cos) = deg.to_radians().sin_cos();
             point(
