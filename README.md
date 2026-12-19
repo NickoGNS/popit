@@ -55,8 +55,8 @@ Popit stays running in the background. Quit it from **Settings → Quit Popit**.
 
 ### Settings
 
-- The gear opens Settings: reorder or remove apps, **Add app…**, max columns, launch at login, open the config file.
-- While Settings is open you can drop files from Explorer onto the drawer to add them.
+- Drop `.exe` or `.lnk` files from Explorer or the desktop onto the drawer to add them.
+- The gear opens Settings: reorder or remove apps, **Add app…**, **Import taskbar pins** (adds the apps pinned to the Windows taskbar, skipping any already in the drawer), max columns, launch at login, open the config file.
 
 ## Updates
 

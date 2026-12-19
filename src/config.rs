@@ -108,6 +108,37 @@ impl Config {
         self.apps.len() != before
     }
 
+    pub fn import_pins(
+        &mut self,
+        pins: &[PathBuf],
+        resolve: impl Fn(&Path) -> Option<PathBuf>,
+    ) -> usize {
+        let exe = |p: &Path| resolve(p).map(|p| Target::Path(p.to_string_lossy().into_owned()));
+        let mut exes: Vec<Target> = self
+            .apps
+            .iter()
+            .filter_map(|a| match &a.target {
+                Target::Path(p) if is_lnk(Path::new(p)) => exe(Path::new(p)),
+                _ => None,
+            })
+            .collect();
+        let mut added = 0;
+        for pin in pins {
+            let resolved = exe(pin);
+            if let Some(e) = &resolved
+                && (exes.iter().any(|k| k.same_as(e))
+                    || self.apps.iter().any(|a| a.target.same_as(e)))
+            {
+                continue;
+            }
+            if self.add_apps([AppEntry::from_path(pin)]) {
+                added += 1;
+                exes.extend(resolved);
+            }
+        }
+        added
+    }
+
     #[must_use = "false: nothing changed, so nothing to save"]
     pub fn set_folder(&mut self, i: usize, name: &str) -> bool {
         let Some(app) = self.apps.get_mut(i) else {
@@ -230,6 +261,34 @@ impl AppEntry {
             folder: None,
         }
     }
+}
+
+pub fn pins_dir() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
+    Some(
+        PathBuf::from(appdata)
+            .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"),
+    )
+}
+
+pub fn scan_pins(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let read = std::fs::read_dir(dir).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => "No taskbar pins folder found".to_string(),
+        _ => format!("Could not read the taskbar pins folder ({e})"),
+    })?;
+    let mut pins: Vec<PathBuf> = read
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| is_lnk(p))
+        .collect();
+    pins.sort();
+    Ok(pins)
+}
+
+fn is_lnk(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
 }
 
 pub fn default_path() -> Option<PathBuf> {
@@ -539,6 +598,49 @@ mod tests {
         assert!(!c.add_apps([app("B")]), "paths ignore case on Windows");
         assert!(c.add_apps([app("b"), app("d")]));
         assert_eq!(names(&c), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn scanning_pins_takes_only_lnk_files_directly_in_the_folder() {
+        let dir = Scratch::new("pins");
+        std::fs::create_dir_all(dir.file("Tombstones")).unwrap();
+        for f in ["B.lnk", "a.LNK", "notes.txt", "Tombstones/Old.lnk"] {
+            std::fs::write(dir.file(f), "").unwrap();
+        }
+        std::fs::create_dir_all(dir.file("Folder.lnk")).unwrap();
+        assert_eq!(
+            scan_pins(&dir.0).unwrap(),
+            [dir.file("B.lnk"), dir.file("a.LNK")]
+        );
+    }
+
+    #[test]
+    fn scanning_a_missing_pins_folder_is_an_error() {
+        assert!(scan_pins(&Scratch::new("nopins").file("x")).is_err());
+    }
+
+    fn fake_resolve(p: &Path) -> Option<PathBuf> {
+        let name = p.file_stem()?.to_str()?;
+        (name != "Store").then(|| PathBuf::from(format!(r"C:\Apps\{name}.exe")))
+    }
+
+    #[test]
+    fn importing_pins_skips_apps_already_in_the_drawer_as_exe_or_lnk() {
+        let mut c = Config {
+            apps: vec![
+                app(r"C:\Apps\Disc.exe"),
+                app(r"C:\Links\Chat.lnk"),
+                app(r"C:\Pins\Mail.lnk"),
+            ],
+            ..Config::default()
+        };
+        let mut pins: Vec<PathBuf> = ["Disc", "Chat", "Mail", "Code", "Code2", "Store"]
+            .map(|n| PathBuf::from(format!(r"C:\Pins\{n}.lnk")))
+            .into();
+        pins.push(PathBuf::from(r"C:\Other\Code.lnk"));
+        assert_eq!(c.import_pins(&pins, fake_resolve), 3);
+        assert_eq!(c.apps.len(), 6);
+        assert_eq!(c.import_pins(&pins, fake_resolve), 0);
     }
 
     fn touch(path: &Path) {

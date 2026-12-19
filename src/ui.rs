@@ -1,10 +1,11 @@
 use crate::config::{AppEntry, Config, ConfigFile, FolderName, Slot, Surface};
 use crate::layout::{self, Degrees, LogicalSize, PhysicalPoint, PhysicalSize};
 use crate::session::{
-    Edited, Editing, FailedIn, FanChildren, Progress, Session, Toggled, View, ease_glows,
+    Blur, Edited, Editing, FailedIn, FanChildren, Progress, Session, Settle, Toggled, View,
+    ease_glows,
 };
 use crate::target::Target;
-use crate::{update, win};
+use crate::{config, update, win};
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::prelude::FluentBuilder;
@@ -17,6 +18,7 @@ use windows::Win32::Foundation::HWND;
 
 const MARGIN: f32 = 8.0;
 const BLANK_FRAME_SETTLE: Duration = Duration::from_millis(32);
+const BLUR_POLL: Duration = Duration::from_millis(40);
 const ICON_PX: i32 = 64;
 const ICON_SIZE: f32 = 40.0;
 const SYMBOLS: &str = "Segoe MDL2 Assets";
@@ -99,11 +101,13 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Self {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active()
-                && !this.explorer_menu_open
-                && this.session.hides_on_blur()
-            {
-                this.hide(cx);
+            if window.is_window_active() || this.explorer_menu_open {
+                return;
+            }
+            match this.session.blurred(win::left_button_down()) {
+                Blur::Hide => this.hide(cx),
+                Blur::Defer => this.hide_after_release(window, cx),
+                Blur::Ignore => {}
             }
         });
         win::strip_frame(win::hwnd(window));
@@ -384,6 +388,29 @@ impl Launcher {
         .detach();
     }
 
+    fn hide_after_release(&mut self, window: &Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BLUR_POLL).await;
+                let Ok(settle) = this.update_in(cx, |this, window, _| {
+                    this.session
+                        .settle(win::left_button_down(), window.is_window_active())
+                }) else {
+                    break;
+                };
+                match settle {
+                    Settle::Wait => {}
+                    Settle::Hide => {
+                        this.update(cx, |this, cx| this.hide(cx)).ok();
+                        break;
+                    }
+                    Settle::Done => break,
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.reset_hover();
         self.session.hide(Instant::now());
@@ -613,6 +640,35 @@ impl Launcher {
         {
             self.changed(cx);
         }
+    }
+
+    fn import_pins(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = config::pins_dir() else {
+            self.session
+                .set_status("No taskbar pins folder found".into());
+            return cx.notify();
+        };
+        let pins = match config::scan_pins(&dir) {
+            Ok(pins) => pins,
+            Err(e) => {
+                self.session.set_status(e);
+                return cx.notify();
+            }
+        };
+        let added = self
+            .config
+            .import_pins(&pins, |p| win::shortcut_target(&p.to_string_lossy()));
+        if added > 0 {
+            self.changed(cx);
+        }
+        if self.session.status().is_none() {
+            self.session.set_status(match added {
+                0 => "No new taskbar pins".into(),
+                1 => "Added 1 taskbar pin".into(),
+                n => format!("Added {n} taskbar pins"),
+            });
+        }
+        cx.notify();
     }
 
     fn open_actions(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1450,20 +1506,28 @@ impl Launcher {
                     .children(rows),
             )
             .child(
-                primary_button("add", "Add app…").on_click(cx.listener(|_, _, window, cx| {
-                    let picked = cx.prompt_for_paths(PathPromptOptions {
-                        files: true,
-                        directories: false,
-                        multiple: true,
-                        prompt: None,
-                    });
-                    cx.spawn_in(window, async move |this, cx| {
-                        if let Ok(Ok(Some(paths))) = picked.await {
-                            this.update(cx, |this, cx| this.add_paths(&paths, cx)).ok();
-                        }
-                    })
-                    .detach();
-                })),
+                h_flex()
+                    .gap_2()
+                    .child(primary_button("add", "Add app…").on_click(cx.listener(
+                        |_, _, window, cx| {
+                            let picked = cx.prompt_for_paths(PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: true,
+                                prompt: None,
+                            });
+                            cx.spawn_in(window, async move |this, cx| {
+                                if let Ok(Ok(Some(paths))) = picked.await {
+                                    this.update(cx, |this, cx| this.add_paths(&paths, cx)).ok();
+                                }
+                            })
+                            .detach();
+                        },
+                    )))
+                    .child(
+                        primary_button("import-pins", "Import taskbar pins")
+                            .on_click(cx.listener(|this, _, _, cx| this.import_pins(cx))),
+                    ),
             )
             .child(
                 setting_row("Max columns").child(
@@ -1676,9 +1740,11 @@ impl Render for Launcher {
                     }
                 }
             }))
-            .on_drop(
-                cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_paths(paths.paths(), cx)),
-            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.session.dropped();
+                win::focus(win::hwnd(window));
+                this.add_paths(paths.paths(), cx)
+            }))
             .size_full()
             .font_family("Segoe UI")
             .text_color(rgb(TEXT))

@@ -174,6 +174,20 @@ pub struct Editing {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum Blur {
+    Ignore,
+    Hide,
+    Defer,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Settle {
+    Wait,
+    Hide,
+    Done,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum FailedIn {
     Drawer,
     Radial,
@@ -187,6 +201,7 @@ pub struct Session {
     open_folder: Option<String>,
     status: Option<String>,
     launching: Option<usize>,
+    blur_pending: bool,
 }
 
 impl Session {
@@ -201,6 +216,7 @@ impl Session {
             open_folder: None,
             status: None,
             launching: None,
+            blur_pending: false,
         }
     }
 
@@ -267,6 +283,39 @@ impl Session {
         self.is_shown() && matches!(self.view, View::Drawer)
     }
 
+    pub fn blurred(&mut self, drag_may_start: bool) -> Blur {
+        if !self.hides_on_blur() {
+            return Blur::Ignore;
+        }
+        if !drag_may_start {
+            return Blur::Hide;
+        }
+        if std::mem::replace(&mut self.blur_pending, true) {
+            Blur::Ignore
+        } else {
+            Blur::Defer
+        }
+    }
+
+    pub fn dropped(&mut self) {
+        self.blur_pending = false;
+    }
+
+    pub fn settle(&mut self, left_down: bool, active: bool) -> Settle {
+        if !self.blur_pending {
+            return Settle::Done;
+        }
+        if left_down {
+            return Settle::Wait;
+        }
+        self.blur_pending = false;
+        if !active && self.hides_on_blur() {
+            Settle::Hide
+        } else {
+            Settle::Done
+        }
+    }
+
     pub fn toggle(&mut self, now: Instant) -> Toggled {
         let was_shown = self.is_shown();
         match self.visibility.toggle(now) {
@@ -288,6 +337,7 @@ impl Session {
     pub fn hide(&mut self, now: Instant) {
         self.visibility = self.visibility.hide(now);
         self.launching = None;
+        self.blur_pending = false;
     }
 
     pub fn open_drawer(&mut self) {
@@ -572,6 +622,57 @@ mod tests {
         s.toggle_settings();
         s.hide(t);
         assert!(!s.hides_on_blur());
+    }
+
+    #[test]
+    fn blur_with_the_button_up_hides_at_once() {
+        let (mut s, t) = open();
+        assert_eq!(s.blurred(false), Blur::Hide);
+        s.toggle_settings();
+        assert_eq!(s.blurred(false), Blur::Ignore);
+        s.toggle_settings();
+        s.hide(t);
+        assert_eq!(s.blurred(false), Blur::Ignore);
+    }
+
+    #[test]
+    fn blur_with_the_button_held_waits_for_the_release_then_hides() {
+        let (mut s, _) = open();
+        assert_eq!(s.blurred(true), Blur::Defer);
+        assert_eq!(s.blurred(true), Blur::Ignore);
+        assert_eq!(s.settle(true, false), Settle::Wait);
+        assert!(s.is_shown());
+        assert_eq!(s.settle(false, false), Settle::Hide);
+        assert_eq!(s.settle(false, false), Settle::Done);
+    }
+
+    #[test]
+    fn a_deferred_blur_is_dropped_when_the_window_is_active_again() {
+        let (mut s, _) = open();
+        s.blurred(true);
+        assert_eq!(s.settle(false, true), Settle::Done);
+        assert_eq!(s.blurred(false), Blur::Hide);
+    }
+
+    #[test]
+    fn a_drop_during_a_deferred_blur_keeps_the_drawer_open() {
+        let (mut s, _) = open();
+        assert_eq!(s.blurred(true), Blur::Defer);
+        s.dropped();
+        assert_eq!(s.settle(false, false), Settle::Done);
+        assert!(s.is_shown());
+    }
+
+    #[test]
+    fn a_deferred_blur_is_dropped_when_the_drawer_no_longer_hides_on_blur() {
+        let (mut s, _) = open();
+        s.blurred(true);
+        s.toggle_settings();
+        assert_eq!(s.settle(false, false), Settle::Done);
+        let (mut s, t) = open();
+        s.blurred(true);
+        s.hide(t);
+        assert_eq!(s.settle(true, false), Settle::Done);
     }
 
     #[test]

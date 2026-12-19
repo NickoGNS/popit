@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VK_SPACE,
+    GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VK_LBUTTON, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, ASSOCF_NONE,
@@ -138,6 +138,10 @@ pub fn listen_radial_hotkey(on_press: impl Fn() + Send + 'static) -> Result<(), 
 
 pub fn key_down(vkey: u16) -> bool {
     unsafe { GetAsyncKeyState(vkey as i32) < 0 }
+}
+
+pub fn left_button_down() -> bool {
+    key_down(VK_LBUTTON.0)
 }
 
 pub fn hwnd(window: &impl HasWindowHandle) -> HWND {
@@ -494,7 +498,7 @@ pub fn launch(target: &Target, args: Option<&str>) -> Result<(), String> {
     }
 }
 
-pub use entry_menu::{MenuOutcome, ShellMenu, reveal};
+pub use entry_menu::{MenuOutcome, ShellMenu, reveal, shortcut_target};
 
 mod entry_menu {
     use super::{Com, PhysicalPoint, system_file};
@@ -544,7 +548,7 @@ mod entry_menu {
             .map_err(|e| format!("Could not open Explorer ({e})"))
     }
 
-    fn shortcut_target(lnk: &str) -> Option<PathBuf> {
+    pub fn shortcut_target(lnk: &str) -> Option<PathBuf> {
         let _com = Com::init();
         unsafe {
             let link: IShellLinkW =
