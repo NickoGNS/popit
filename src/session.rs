@@ -43,6 +43,7 @@ pub struct Radial {
     pub drag: Option<Drag>,
     /// Degrees each wedge is still short of its place, easing to 0 after a reorder.
     pub slide: Vec<f32>,
+    pub dragged: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -219,13 +220,26 @@ pub enum FailedIn {
     Radial,
 }
 
+struct Status {
+    text: String,
+    kind: Kind,
+    unseen: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum Kind {
+    News,
+    LostEdit,
+    Error,
+}
+
 pub struct Session {
     view: View,
     visibility: Visibility,
     editing: Option<Editing>,
     actions: Option<usize>,
     open_folder: Option<String>,
-    status: Option<String>,
+    status: Option<Status>,
     launching: Option<usize>,
     blur_pending: bool,
 }
@@ -287,7 +301,11 @@ impl Session {
     }
 
     pub fn status(&self) -> Option<&str> {
-        self.status.as_deref()
+        self.status.as_ref().map(|s| s.text.as_str())
+    }
+
+    pub fn status_is_news(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.kind == Kind::News)
     }
 
     pub fn radial(&self) -> Option<&Radial> {
@@ -371,7 +389,10 @@ impl Session {
         self.view = View::Drawer;
         self.clear_modes();
         self.open_folder = None;
-        self.status = None;
+        self.status = self.status.take().filter(|s| s.unseen);
+        if let Some(s) = &mut self.status {
+            s.unseen = false;
+        }
     }
 
     pub fn open_radial(&mut self, center: PhysicalPoint, px_per_logical: PxPerLogical) -> bool {
@@ -390,6 +411,7 @@ impl Session {
             glow: Vec::new(),
             drag: None,
             slide: Vec::new(),
+            dragged: false,
         });
         self.clear_modes();
         true
@@ -437,14 +459,31 @@ impl Session {
         self.editing.take()
     }
 
-    pub fn set_status(&mut self, status: String) {
-        self.status = Some(status);
+    pub fn set_status(&mut self, text: String) {
+        self.put_status(text, Kind::Error);
+    }
+
+    pub fn set_news(&mut self, text: String) {
+        self.put_status(text, Kind::News);
+    }
+
+    /// The next good save clears it, seen or not: the file then holds every edit.
+    pub fn set_lost_edit(&mut self, text: String) {
+        self.put_status(text, Kind::LostEdit);
+    }
+
+    fn put_status(&mut self, text: String, kind: Kind) {
+        let unseen = !self.is_shown() || self.is_radial();
+        self.status = Some(Status { text, kind, unseen });
     }
 
     pub fn saved(&mut self, result: io::Result<()>) {
         match result {
-            Ok(()) => self.status = None,
-            Err(e) => self.status = Some(format!("Could not save settings: {e}")),
+            Ok(()) => {
+                let keep = |s: &Status| s.unseen && s.kind == Kind::Error;
+                self.status = self.status.take().filter(keep);
+            }
+            Err(e) => self.set_lost_edit(format!("Could not save settings: {e}")),
         }
     }
 
@@ -465,13 +504,14 @@ impl Session {
 
     pub fn fail_launch(&mut self, error: String) -> FailedIn {
         self.launching = None;
-        self.set_status(error);
-        if self.is_radial() {
+        let failed_in = if self.is_radial() {
             self.view = View::Drawer;
             FailedIn::Radial
         } else {
             FailedIn::Drawer
-        }
+        };
+        self.set_status(error);
+        failed_in
     }
 
     fn clear_modes(&mut self) {
@@ -498,6 +538,7 @@ mod tests {
             glow: Vec::new(),
             drag: None,
             slide: vec![90.0, -45.0, 0.0],
+            dragged: false,
         };
         assert!(r.step_slide(false));
         assert!(r.slide[0] > 0.0 && r.slide[0] < 90.0 && r.slide[1] < 0.0);
@@ -527,6 +568,7 @@ mod tests {
             glow: Vec::new(),
             drag: None,
             slide: Vec::new(),
+            dragged: false,
         };
         let at = |deg: f32, dist: f32| {
             let (sin, cos) = deg.to_radians().sin_cos();
@@ -888,6 +930,53 @@ mod tests {
         assert!(s.is_shown(), "hiding here would swallow the error");
         assert!(s.radial().is_none() && !s.is_settings());
         assert_eq!(s.status(), Some("no such file"));
+        s.hide(Instant::now());
+        s.open_drawer();
+        assert_eq!(s.status(), None, "the drawer already showed it");
+    }
+
+    #[test]
+    fn an_error_nobody_saw_is_kept_for_one_opening_of_the_drawer() {
+        let (mut s, t) = open();
+        s.hide(t);
+        s.set_status("no such file".into());
+        s.saved(Ok(()));
+        assert_eq!(s.status(), Some("no such file"), "a good save leaves it");
+        s.open_drawer();
+        assert_eq!(s.status(), Some("no such file"));
+        s.hide(t);
+        s.open_drawer();
+        assert_eq!(s.status(), None, "seen once");
+
+        s.open_radial(pt(0, 0), PxPerLogical(1.0));
+        s.set_status("no menu".into());
+        s.open_drawer();
+        assert_eq!(s.status(), Some("no menu"), "the radial shows no status");
+
+        s.hide(t);
+        s.saved(Err(io::Error::other("Access is denied")));
+        s.open_drawer();
+        assert_eq!(
+            s.status(),
+            Some("Could not save settings: Access is denied")
+        );
+
+        s.hide(t);
+        s.saved(Err(io::Error::other("Access is denied")));
+        s.saved(Ok(()));
+        s.open_drawer();
+        assert_eq!(s.status(), None, "the good save took that edit along");
+    }
+
+    #[test]
+    fn news_is_told_apart_from_errors_and_keeps_that_across_an_opening() {
+        let (mut s, t) = open();
+        s.hide(t);
+        s.set_news("Added 1 taskbar pin".into());
+        s.open_drawer();
+        assert!(s.status_is_news());
+        s.set_status("boom".into());
+        assert!(!s.status_is_news());
     }
 
     #[test]

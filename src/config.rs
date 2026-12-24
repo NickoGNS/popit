@@ -208,11 +208,20 @@ impl Config {
             }
         }
         if surface == Surface::Radial {
+            let place = |f: &dyn Fn(&str) -> bool| self.radial_order.iter().position(|k| f(k));
+            let owned: Vec<String> = (0..self.apps.len())
+                .map(|i| self.slot_key(&Slot::App(i)))
+                .collect();
             slots.sort_by_key(|s| {
                 let key = self.slot_key(s);
-                self.radial_order
-                    .iter()
-                    .position(|k| *k == key)
+                let target = key.split('|').next();
+                place(&|k| k == key)
+                    // `args` changed by hand: the old key is one that no app has now.
+                    .or_else(|| {
+                        place(&|k| k.split('|').next() == target && !owned.iter().any(|o| o == k))
+                    })
+                    // Orders saved by 0.1.5 hold the bare target.
+                    .or_else(|| place(&|k| Some(k) == target))
                     .unwrap_or(usize::MAX)
             });
         }
@@ -220,9 +229,16 @@ impl Config {
     }
 
     /// Identity of a wedge in `radial_order`; no real target starts with `folder:`.
+    // shortcut: two entries with the same target and args still share a key; give entries an id if that bites.
     pub fn slot_key(&self, slot: &Slot) -> String {
         match slot {
-            Slot::App(i) => self.apps[*i].target.as_str().to_string(),
+            Slot::App(i) => {
+                let app = &self.apps[*i];
+                match &app.args {
+                    Some(args) => format!("{}|{args}", app.target.as_str()),
+                    None => app.target.as_str().to_string(),
+                }
+            }
             Slot::Folder(name) => format!("folder:{name}"),
         }
     }
@@ -467,6 +483,7 @@ pub struct ConfigFile {
     path: PathBuf,
     mtime: Option<SystemTime>,
     broken: bool,
+    behind: bool,
 }
 
 impl ConfigFile {
@@ -475,6 +492,7 @@ impl ConfigFile {
             path,
             mtime: None,
             broken: false,
+            behind: false,
         }
     }
 
@@ -486,14 +504,21 @@ impl ConfigFile {
         modified(&self.path) != self.mtime
     }
 
+    /// The last save failed, so the file lacks an edit.
+    pub fn behind(&self) -> bool {
+        self.behind
+    }
+
     pub fn load(&mut self) -> Result<Config, String> {
         let loaded = load(&self.path);
         self.mtime = modified(&self.path);
         self.broken = loaded.is_err();
+        self.behind = false;
         loaded
     }
 
     pub fn save(&mut self, config: &Config) -> io::Result<()> {
+        self.behind = true;
         if self.broken || self.stale() {
             return Err(io::Error::other(
                 "config.toml changed on disk or does not parse",
@@ -501,25 +526,26 @@ impl ConfigFile {
         }
         save(&self.path, config)?;
         self.mtime = modified(&self.path);
+        self.behind = false;
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    struct Scratch(PathBuf);
+    pub(crate) struct Scratch(pub(crate) PathBuf);
 
     impl Scratch {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let dir =
                 std::env::temp_dir().join(format!("popit-test-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             Self(dir)
         }
 
-        fn file(&self, name: &str) -> PathBuf {
+        pub(crate) fn file(&self, name: &str) -> PathBuf {
             self.0.join(name)
         }
     }
@@ -528,6 +554,77 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_saved_wedge_order_prefers_the_key_with_args_and_falls_back_to_the_target() {
+        let chrome = |args: Option<&str>| {
+            let mut a = AppEntry::from_path(Path::new(r"C:\chrome.exe"));
+            a.args = args.map(Into::into);
+            a.pinned = true;
+            a
+        };
+        let mut config = Config {
+            apps: vec![chrome(None), chrome(Some("--x"))],
+            radial_order: vec![r"C:\chrome.exe|--x".into(), r"C:\chrome.exe".into()],
+            ..Config::default()
+        };
+        assert_eq!(config.slots(Surface::Radial), [Slot::App(1), Slot::App(0)]);
+
+        let mut tool = AppEntry::from_path(Path::new(r"C:\tool.exe"));
+        tool.pinned = true;
+        config.apps = vec![tool.clone(), chrome(Some("--x"))];
+        config.radial_order = vec![r"C:\chrome.exe".into(), r"C:\tool.exe".into()];
+        assert_eq!(
+            config.slots(Surface::Radial),
+            [Slot::App(1), Slot::App(0)],
+            "an order saved without args still places the entry"
+        );
+        config.radial_order[0] = r"C:\chrome.exe|--old".into();
+        assert_eq!(
+            config.slots(Surface::Radial),
+            [Slot::App(1), Slot::App(0)],
+            "args changed by hand keep the place"
+        );
+
+        config.apps = vec![chrome(Some("a")), tool.clone(), chrome(Some("c"))];
+        config.radial_order = [r"C:\chrome.exe|a", r"C:\tool.exe", r"C:\chrome.exe|b"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            config.slots(Surface::Radial),
+            [Slot::App(0), Slot::App(1), Slot::App(2)],
+            "also when the exe is listed twice"
+        );
+        config.apps[0].pinned = false;
+        assert_eq!(
+            config.slots(Surface::Radial),
+            [Slot::App(1), Slot::App(2)],
+            "an unpinned entry still owns its key"
+        );
+
+        config.apps = vec![chrome(Some("new")), chrome(Some("a")), tool.clone()];
+        config.radial_order.pop();
+        config.radial_order.insert(0, r"C:\gone.exe".into());
+        assert_eq!(
+            config.slots(Surface::Radial),
+            [Slot::App(1), Slot::App(2), Slot::App(0)],
+            "an entry the order does not know goes last"
+        );
+
+        config.apps = vec![tool, chrome(None), chrome(Some("a"))];
+        config.radial_order = vec![r"C:\chrome.exe".into(), r"C:\tool.exe".into()];
+        assert_eq!(
+            config.slots(Surface::Radial),
+            [Slot::App(1), Slot::App(2), Slot::App(0)],
+            "an order saved by 0.1.5 places both"
+        );
+        config.radial_order.push(r"C:\chrome.exe|old".into());
+        assert_eq!(
+            config.slots(Surface::Radial),
+            [Slot::App(1), Slot::App(0), Slot::App(2)],
+            "an entry's own old key comes before the bare target"
+        );
     }
 
     #[test]
@@ -877,7 +974,7 @@ mod tests {
         assert_eq!(c.import_pins(&pins, fake_resolve), 0);
     }
 
-    fn touch(path: &Path) {
+    pub(crate) fn touch(path: &Path) {
         let before = modified(path).unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         file.set_modified(before + std::time::Duration::from_secs(5))
@@ -895,10 +992,11 @@ mod tests {
         std::fs::write(&path, "max_columns = 3\n").unwrap();
         touch(&path);
         assert!(file.stale());
-        assert!(file.save(&config).is_err());
+        assert!(file.save(&config).is_err() && file.behind());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "max_columns = 3\n");
         config = file.load().unwrap();
         assert_eq!(config.max_columns, 3, "the edit was taken in");
+        assert!(!file.behind());
         assert!(file.save(&config).is_ok());
 
         std::fs::write(&path, "[[apps]\n").unwrap();

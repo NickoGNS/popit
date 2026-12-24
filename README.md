@@ -7,7 +7,7 @@ A small app drawer for the Windows taskbar. Pin it, click it, and a rounded grid
 ![The Popit drawer on a dark panel: two rows of app tiles, with the Tools folder open and its five apps in a panel under the row.](assets/drawer.png)
 
 > [!NOTE]
-> Early (v0.1.5), one maintainer. The exe is not code-signed yet, so Windows SmartScreen warns on first run.
+> Early (v0.1.6), one maintainer. The exe is not code-signed yet, so Windows SmartScreen warns on first run.
 > Windows only. Developed on Windows 11; Windows 10 is untested. MIT licensed.
 
 Windows gives you two ways to launch an app: a taskbar pin, which takes one slot per app, and the Start menu, which lists everything installed. Popit sits between them: one taskbar icon that opens only the apps you chose, grouped in folders, with a radial for the few you reach for all day.
@@ -45,7 +45,7 @@ Popit stays running in the background. Quit it from **Settings → Quit Popit**.
   - **More options** opens Windows' own right-click menu for the app, with whatever your shell extensions add.
 - Keys **1** to **9** open the matching tile of the drawer, counting from the top left: an app launches, a folder opens. **Ctrl+,** opens Settings.
 - Click a folder tile to open its apps in a panel under its row; click it again to close.
-- Drag a tile onto another to move it there. An app dropped on a folder tile joins that folder; an app dropped on a tile inside a folder panel takes its place and its folder; a folder tile moves all its apps together. To take an app out of a folder, drop it on a loose tile.
+- Drag a tile onto another to move it there. An app dropped on a folder tile joins that folder; an app dropped on a tile inside a folder panel takes its place and its folder; a folder tile moves all its apps together. To take an app out of a folder, drop it on a loose tile. Esc during a drag puts everything back. Closing the drawer or letting go outside it keeps the new order.
 - Right-click a folder tile to pin the whole folder to the radial (right-click again to unpin).
 
 ### Radial selector
@@ -54,7 +54,7 @@ Popit stays running in the background. Quit it from **Settings → Quit Popit**.
 
 - Hold **Ctrl+Alt+Space**: the radial opens at the cursor with your pinned apps as wedges of a wheel (up to 12 wedges; a folder is one). Point at one and release the keys (or click) to launch it. Release with nothing pointed at, or press Esc, to close it.
 - A pinned folder is one wedge, and all its apps fan out past the wheel: move outward and point at one, then release. An app pinned inside a folder is its own wedge as well.
-- Press a wedge and drag (keys held): it lifts and follows the mouse, and the others slide aside as you cross them. The radial keeps its own order, separate from the drawer's. Dropped on a folder wedge, an app joins that folder. A click without moving still launches. Releasing the keys mid-drag drops it where it is.
+- Press a wedge and drag (keys held): it lifts and follows the mouse, and the others slide aside as you cross them. The radial keeps its own order, separate from the drawer's. Dropped on a folder wedge, an app joins that folder. A click without moving still launches. Releasing the keys mid-drag drops the wedge where it is, and after a drag the keys only close the radial. Esc during a drag puts the wedges back.
 
 ### Settings
 

@@ -147,6 +147,8 @@ pub fn left_button_down() -> bool {
 pub fn hwnd(window: &impl HasWindowHandle) -> HWND {
     match window.window_handle().map(|h| h.as_raw()) {
         Ok(RawWindowHandle::Win32(h)) => HWND(h.hwnd.get() as _),
+        #[cfg(test)]
+        Err(_) => HWND::default(),
         _ => unreachable!("gpui windows are Win32 windows"),
     }
 }
@@ -260,8 +262,13 @@ fn rect(r: RECT) -> PhysicalRect {
     }
 }
 
+#[cfg(test)]
+thread_local!(pub static SHOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// Must not run inside a gpui update: the resize it causes re-enters gpui.
 pub fn show_at(hwnd: HWND, origin: PhysicalPoint, size: PhysicalSize) {
+    #[cfg(test)]
+    SHOWN.with(|n| n.set(n.get() + 1));
     unsafe {
         // A second pass undoes the size Windows suggests when the move crosses a DPI change.
         for _ in 0..2 {

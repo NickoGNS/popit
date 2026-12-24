@@ -1,5 +1,5 @@
 use crate::config::{AppEntry, Config, ConfigFile, FolderName, Slot, Surface};
-use crate::layout::{self, Degrees, LogicalSize, PhysicalPoint, PhysicalSize};
+use crate::layout::{self, Degrees, PhysicalPoint, PhysicalSize};
 use crate::session::{
     Blur, Drag, Edited, Editing, FailedIn, FanChildren, Progress, Session, Settle, Toggled, View,
     ease_glows,
@@ -50,7 +50,8 @@ const RADIUS_WINDOW: f32 = 16.0;
 const CORNER: f32 = 6.0;
 const WHEEL_GAP: f32 = 4.5;
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(10);
-const DEV_BUILD: bool = cfg!(debug_assertions);
+// A release test run must not rewrite the owner's launch-at-login entry either.
+const DEV_BUILD: bool = cfg!(any(debug_assertions, test));
 
 pub enum Signal {
     Toggle,
@@ -89,6 +90,7 @@ pub struct Launcher {
     update_note: Option<String>,
     /// Drawer drag: the payload it began with, and the tile as it stands now (it moves live).
     drag: Option<(Slot, Slot)>,
+    before_drag: Option<Config>,
     /// Tiles still short of their new cell after a live reorder, as pixels, by (in panel, key).
     slides: HashMap<(bool, String), (f32, f32)>,
     slide_epoch: u64,
@@ -145,6 +147,7 @@ impl Launcher {
             updating: false,
             update_note: None,
             drag: None,
+            before_drag: None,
             slides: HashMap::new(),
             slide_epoch: 0,
             slide_until: Instant::now(),
@@ -256,7 +259,10 @@ impl Launcher {
     }
 
     fn show_radial(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reload_if_stale(cx);
+        // A drawer drag reloads when it ends below, and says that its order was lost.
+        if self.drag.is_none() {
+            self.reload_if_stale(cx);
+        }
         if self.config_error.is_some() {
             if self.session.is_shown() {
                 self.place(cx);
@@ -281,6 +287,13 @@ impl Launcher {
         let was_shown = self.session.is_shown();
         if !self.session.open_radial(center, monitor.px_per_logical) {
             return;
+        }
+        cx.stop_active_drag(window);
+        self.end_drag(None, cx);
+        if self.config_error.is_some() {
+            self.session.open_drawer();
+            self.place(cx);
+            return cx.notify();
         }
         self.animate = win::animations_enabled();
         if !self.animate
@@ -308,7 +321,10 @@ impl Launcher {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(16))
                     .await;
-                if !matches!(this.update(cx, |this, cx| this.radial_tick(cx)), Ok(true)) {
+                let tick = this.update(cx, |this, cx| {
+                    this.radial_tick(win::key_down(win::RADIAL_KEY), cx)
+                });
+                if !matches!(tick, Ok(true)) {
                     break;
                 }
             }
@@ -316,10 +332,12 @@ impl Launcher {
         .detach();
     }
 
-    fn radial_tick(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.session.radial().is_some() && !win::key_down(win::RADIAL_KEY) {
-            if self.lifted() {
-                self.radial_release(cx);
+    fn radial_tick(&mut self, held: bool, cx: &mut Context<Self>) -> bool {
+        if !held && let Some(radial) = self.session.radial() {
+            if radial.dragged && self.session.launching().is_none() {
+                if self.lifted() {
+                    self.radial_release(cx);
+                }
                 self.hide(cx);
             } else {
                 self.finish_radial(cx);
@@ -391,6 +409,8 @@ impl Launcher {
             }
             d.lifted = true;
             r.drag = Some(d);
+            r.dragged = true;
+            self.before_drag.get_or_insert_with(|| self.config.clone());
         }
         let Some(to) = r.selected.filter(|&t| t != d.from) else {
             return true;
@@ -463,6 +483,8 @@ impl Launcher {
     }
 
     fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The release of a drag that hiding cut short never reached the hidden window.
+        cx.stop_active_drag(window);
         self.reload_if_stale(cx);
         self.anchor = win::cursor_pos();
         self.animate = win::animations_enabled();
@@ -470,6 +492,16 @@ impl Launcher {
         self.place(cx);
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    fn status_line(&self) -> Option<(&str, u32)> {
+        match self.session.status() {
+            Some(s) if self.session.status_is_news() => Some((s, TEXT2)),
+            status => status
+                .or(self.radial_error.as_deref())
+                .or(self.login_error.as_deref())
+                .map(|s| (s, DANGER)),
+        }
     }
 
     fn hover(&mut self, id: TileId, over: bool, cx: &mut Context<Self>) {
@@ -527,12 +559,13 @@ impl Launcher {
     }
 
     pub fn hide(&mut self, cx: &mut Context<Self>) {
-        if self.drag.take().is_some() {
-            self.slides.clear();
-            self.session.saved(self.file.save(&self.config));
-        }
-        self.reset_hover();
         self.session.hide(Instant::now());
+        self.drag = None;
+        self.slides.clear();
+        self.reset_hover();
+        if self.before_drag.is_some() {
+            self.changed(cx);
+        }
         cx.notify();
         let hwnd = self.hwnd;
         cx.spawn(async move |this, cx| {
@@ -550,9 +583,13 @@ impl Launcher {
     }
 
     fn place(&self, cx: &mut Context<Self>) {
+        if !self.session.is_shown() {
+            return;
+        }
         let view = match self.session.view() {
             View::Settings => layout::SETTINGS_SIZE,
-            View::Radial(_) => LogicalSize::new(layout::RADIAL_SIZE, layout::RADIAL_SIZE),
+            // The radial sits on the cursor, not at the drawer's anchor.
+            View::Radial(_) => return,
             View::Drawer if self.config_error.is_some() => layout::ERROR_SIZE,
             View::Drawer => {
                 let open = self
@@ -595,6 +632,9 @@ impl Launcher {
             Ok(config) => {
                 self.config = config;
                 self.config_error = None;
+                self.session.edited();
+                self.drag = None;
+                self.before_drag = None;
                 let listed = |t: &Target| self.config.apps.iter().any(|a| &a.target == t);
                 self.icons.retain(|t, _| listed(t));
                 self.icon_colors.retain(|t, _| listed(t));
@@ -650,31 +690,30 @@ impl Launcher {
         if !stale && self.config_error.is_none() {
             return false;
         }
-        if stale && self.config_error.is_none() && self.session.status().is_none() {
+        if stale && self.config_error.is_none() {
             self.session
-                .set_status("Config reloaded: repeat your edit".into());
+                .set_lost_edit("Config reloaded: repeat your edit".into());
         }
-        if self.session.is_shown() {
-            self.place(cx);
-        }
+        self.place(cx);
         cx.notify();
         true
     }
 
-    fn changed(&mut self, cx: &mut Context<Self>) {
+    fn changed(&mut self, cx: &mut Context<Self>) -> bool {
+        self.before_drag = None;
         self.session.edited();
         self.reset_hover();
         if self.config_blocks_edit(cx) {
-            return;
+            return false;
         }
-        self.session.saved(self.file.save(&self.config));
+        let result = self.file.save(&self.config);
+        let saved = result.is_ok();
+        self.session.saved(result);
         self.forget_missing_folder();
         self.load_icons(cx);
-        // The radial sits on the cursor, not at the drawer's anchor.
-        if self.session.is_shown() && !self.session.is_radial() {
-            self.place(cx);
-        }
+        self.place(cx);
         cx.notify();
+        saved
     }
 
     fn forget_missing_folder(&mut self) {
@@ -740,6 +779,9 @@ impl Launcher {
                         this.hide(cx);
                     }
                     Err(e) => {
+                        if this.lifted() {
+                            this.radial_release(cx);
+                        }
                         if this.session.fail_launch(e) == FailedIn::Radial {
                             this.anchor = win::cursor_pos();
                             this.place(cx);
@@ -768,7 +810,11 @@ impl Launcher {
                 .set_status("No taskbar pins folder found".into());
             return cx.notify();
         };
-        let pins = match config::scan_pins(&dir) {
+        self.import_pins_from(&dir, cx);
+    }
+
+    fn import_pins_from(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) {
+        let pins = match config::scan_pins(dir) {
             Ok(pins) => pins,
             Err(e) => {
                 self.session.set_status(e);
@@ -778,11 +824,10 @@ impl Launcher {
         let added = self
             .config
             .import_pins(&pins, |p| win::shortcut_target(&p.to_string_lossy()));
-        if added > 0 {
-            self.changed(cx);
-        }
-        if self.session.status().is_none() {
-            self.session.set_status(match added {
+        // Pins from an import that could not save are not new, so the save is tried again here.
+        let in_file = added == 0 && !self.file.behind();
+        if in_file || self.changed(cx) {
+            self.session.set_news(match added {
                 0 => "No new taskbar pins".into(),
                 1 => "Added 1 taskbar pin".into(),
                 n => format!("Added {n} taskbar pins"),
@@ -911,12 +956,13 @@ impl Launcher {
 
     fn toggle_folder_pin(&mut self, name: &str, cx: &mut Context<Self>) {
         if self.config.toggle_folder_pin(name) {
-            self.changed(cx);
-            self.session.set_status(if self.config.folder_pinned(name) {
-                format!("{name} pinned to the radial")
-            } else {
-                format!("{name} unpinned from the radial")
-            });
+            if self.changed(cx) {
+                self.session.set_news(if self.config.folder_pinned(name) {
+                    format!("{name} pinned to the radial")
+                } else {
+                    format!("{name} unpinned from the radial")
+                });
+            }
         } else {
             self.session.set_status(format!(
                 "Radial full ({} wedges): unpin one first",
@@ -940,9 +986,12 @@ impl Launcher {
             return;
         }
         let before = self.cells();
+        let was = self.config.clone();
         if !self.config.move_slot(&cur, onto) {
             return;
         }
+        self.before_drag.get_or_insert(was);
+        self.session.edited();
         let now = match (&cur, onto) {
             (Slot::App(_), Slot::App(j)) => Slot::App(*j),
             _ => cur,
@@ -1002,6 +1051,24 @@ impl Launcher {
             let _ = self.config.move_slot(&cur, onto);
         }
         self.changed(cx);
+    }
+
+    fn undo_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let held = cx.stop_active_drag(window) || self.lifted();
+        if held {
+            if let Some(was) = self.before_drag.take() {
+                self.config = was;
+            }
+            self.drag = None;
+            self.slides.clear();
+            if let Some(r) = self.session.radial_mut() {
+                r.drag = None;
+                r.slide.clear();
+            }
+            self.place(cx);
+            cx.notify();
+        }
+        held
     }
 
     /// Wraps a tile that is still gliding to its new cell.
@@ -1078,7 +1145,7 @@ impl Launcher {
                         Edited::App => self.config.rename_app(index, &text),
                     }
                 {
-                    return self.changed(cx);
+                    self.changed(cx);
                 }
             }
             "backspace" => {
@@ -1661,8 +1728,8 @@ impl Launcher {
             .id("radial")
             .track_focus(&self.focus)
             .key_context("Launcher")
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" {
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" && !this.undo_drag(window, cx) {
                     this.hide(cx);
                 }
             }))
@@ -1671,6 +1738,10 @@ impl Launcher {
                 cx.listener(|this, _, _, cx| this.radial_press(cx)),
             )
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.radial_release(cx)),
+            )
+            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.radial_release(cx)),
             )
@@ -1968,51 +2039,43 @@ impl Render for Launcher {
             .text_xs()
             .text_color(rgb(DIM))
             .gap_2()
-            .child(
-                match (
-                    self.session.editing(),
-                    self.session
-                        .status()
-                        .or(self.radial_error.as_deref())
-                        .or(self.login_error.as_deref()),
-                ) {
-                    (Some(edit), _) => div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(rgb(TEXT))
-                        .child(format!(
-                            "{}: {}|",
-                            match edit.what {
-                                Edited::Folder => "Folder",
-                                Edited::App => "Rename",
-                            },
-                            edit.text
-                        )),
-                    (None, Some(status)) => div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(rgb(DANGER))
-                        .child(status.to_string()),
-                    (None, None) => div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(TEXT))
-                        .child(
-                            match (settings, self.session.open_folder(), actions_app.as_deref()) {
-                                (true, _, None) => "Settings".to_string(),
-                                (true, _, Some(app)) => format!("Settings \u{203a} {app}"),
-                                (false, _, Some(app)) => format!("Popit \u{203a} {app}"),
-                                (false, Some(folder), None) => format!("Popit \u{203a} {folder}"),
-                                (false, None, None) => "Popit".to_string(),
-                            },
-                        ),
-                },
-            )
+            .child(match (self.session.editing(), self.status_line()) {
+                (Some(edit), _) => div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(TEXT))
+                    .child(format!(
+                        "{}: {}|",
+                        match edit.what {
+                            Edited::Folder => "Folder",
+                            Edited::App => "Rename",
+                        },
+                        edit.text
+                    )),
+                (None, Some((status, color))) => div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(color))
+                    .child(status.to_string()),
+                (None, None) => div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(TEXT))
+                    .child(
+                        match (settings, self.session.open_folder(), actions_app.as_deref()) {
+                            (true, _, None) => "Settings".to_string(),
+                            (true, _, Some(app)) => format!("Settings \u{203a} {app}"),
+                            (false, _, Some(app)) => format!("Popit \u{203a} {app}"),
+                            (false, Some(folder), None) => format!("Popit \u{203a} {folder}"),
+                            (false, None, None) => "Popit".to_string(),
+                        },
+                    ),
+            })
             .when(self.config_error.is_none(), |header| {
                 let back = actions_app.is_some() || settings;
                 header.child(
@@ -2037,7 +2100,10 @@ impl Render for Launcher {
             .id("launcher")
             .track_focus(&self.focus)
             .key_context("Launcher")
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" && this.undo_drag(window, cx) {
+                    return;
+                }
                 if this.session.editing().is_some() {
                     this.edit_key(e, cx);
                 } else if e.keystroke.modifiers.control
@@ -2060,6 +2126,10 @@ impl Render for Launcher {
                 }
             }))
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_drag(None, cx)),
+            )
+            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.end_drag(None, cx)),
             )
@@ -2325,6 +2395,21 @@ fn setting_row(label: &'static str) -> Div {
 }
 
 fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    tinted_button(id, label, TEXT, CHIP, HOVER)
+}
+
+fn primary_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    tinted_button(id, label, BG, TEXT, 0xffffff)
+}
+
+// One `hover` call: gpui panics on a second one in debug builds.
+fn tinted_button(
+    id: &'static str,
+    label: &'static str,
+    text: u32,
+    bg: u32,
+    hover: u32,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -2335,18 +2420,11 @@ fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
         .rounded(px(RADIUS_SM))
         .text_size(px(12.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT))
-        .bg(rgb(CHIP))
-        .hover(|s| s.bg(rgb(HOVER)))
+        .text_color(rgb(text))
+        .bg(rgb(bg))
+        .hover(move |s| s.bg(rgb(hover)))
         .cursor_pointer()
         .child(label)
-}
-
-fn primary_button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    button(id, label)
-        .bg(rgb(TEXT))
-        .text_color(rgb(BG))
-        .hover(|s| s.bg(rgb(0xffffff)))
 }
 
 fn switch(id: &'static str, on: bool) -> Stateful<Div> {
@@ -2390,6 +2468,9 @@ fn open_config_button(cx: &mut Context<Launcher>) -> Stateful<Div> {
         this.hide(cx);
     }))
 }
+
+#[cfg(test)]
+mod launcher_tests;
 
 #[cfg(test)]
 mod tests {
